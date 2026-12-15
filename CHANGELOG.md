@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.9.1](https://github.com/open-meteo/open-meteo/compare/1.9.0...1.9.1) (2026-12-15)
+
+
+### Bug Fixes
+
+* cams europe unit conversion ([#2439](https://github.com/open-meteo/open-meteo/issues/2439)) ([18c9926](https://github.com/open-meteo/open-meteo/commit/18c9926b0f4e6005eac4dee96d0ec90b9dd448d8))
+
 ## [1.9.0](https://github.com/open-meteo/open-meteo/compare/1.8.0...1.9.0) (2026-12-14)
 
 
