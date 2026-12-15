@@ -1,0 +1,33 @@
+# ECP fork: build the linux/amd64 Docker image of a pushed `ecp-*` tag and push it to
+# ghcr.io/<owner>/open-meteo:<tag>. Same Dockerfile and flags as the upstream release image.
+name: ECP image
+
+on:
+  push:
+    tags:
+      - 'ecp-*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and push
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
+          REF: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          image="ghcr.io/${REPO,,}:${REF}"
+          echo "$TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
+          docker build --platform linux/amd64 --label "org.opencontainers.image.revision=$(git rev-parse HEAD)" -t "$image" .
+          docker push "$image"
+          docker image inspect "$image" --format '{{.Id}}'
