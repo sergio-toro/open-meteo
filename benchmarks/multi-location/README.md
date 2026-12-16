@@ -26,6 +26,7 @@ here for reproducibility only and is not meant to be merged.
 | `ombench.py` | Median latency, CPU ms per request and byte identity of N containers (the first is the baseline). Container names must start with `om-` |
 | `diffout.py` | Byte comparison of two servers for every URL in FlatBuffers and JSON |
 | `build-image.sh` | Incremental linux/amd64 release build of a checkout into a runnable image, same flags as the upstream Dockerfile |
+| `no-docker/` | The same A/B and identity method without a Docker daemon (chroot into the upstream images), see its README |
 
 ## Usage
 
