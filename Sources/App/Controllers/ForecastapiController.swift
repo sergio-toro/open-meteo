@@ -311,6 +311,7 @@ struct WeatherApiController {
             var options = try params.readerOptions()
             /// Locations of this request are read one after another and often share compressed chunks
             options.decodedChunks = DecodedChunkCache()
+            options.gridCells = GridCellSeriesPool()
             let temporalResolution = params.temporal_resolution ?? temporalResolutionDefault
             
             /// Only read 15 minutely data if actually necessary
@@ -1067,7 +1068,7 @@ enum MultiDomains: String, RawRepresentableString, CaseIterable, Sendable {
                     let rawReader: GenericReader<Domain, Variable>? = try await selection.makeReader(domain: domain, elevation: resolvedElevation, options: options)
                     hasAvailableRun = true
                     guard let rawReader else { return nil }
-                    let reader = GenericReaderCached(reader: rawReader)
+                    let reader = GenericReaderCached(reader: rawReader, gridCells: options.gridCells)
                     if resolvedElevation.isNaN {
                         resolvedElevation = reader.resolvedTargetElevation
                     }
@@ -1109,14 +1110,14 @@ enum MultiDomains: String, RawRepresentableString, CaseIterable, Sendable {
             ) else {
                 return nil
             }
-            let primaryReader = GenericReaderCached(reader: primaryRawReader)
+            let primaryReader = GenericReaderCached(reader: primaryRawReader, gridCells: options.gridCells)
             let resolvedElevation = elevation.isFinite ? elevation : primaryReader.resolvedTargetElevation
             let supplementalReader: GenericReaderCached<SupplementalDomain, SupplementalVariable>?
             do {
                 let rawReader: GenericReader<SupplementalDomain, SupplementalVariable>? = try await selection.makeReader(
                     domain: supplemental.0, elevation: resolvedElevation, options: options
                 )
-                supplementalReader = rawReader.map { GenericReaderCached(reader: $0) }
+                supplementalReader = rawReader.map { GenericReaderCached(reader: $0, gridCells: options.gridCells) }
             } catch ForecastApiError.modelRunUnavailable {
                 supplementalReader = nil
             }

@@ -369,7 +369,7 @@ extension GenericDomain {
     func makeDerivedDaily<Variable: GenericVariable>(variableType: Variable.Type, lat: Float, lon: Float, elevation: Float, mode: GridSelectionMode, options: GenericReaderOptions) async throws -> (some GenericReaderOptionalProtocol<ForecastVariableDaily>)? {
         let reader = try await GenericReader<Self, Variable>(domain: self, lat: lat, lon: lon, elevation: elevation, mode: mode, options: options)
         return reader.map {
-            VariableDailyDeriver(reader: GenericReaderCached(reader: $0), countEnsembleMember: countEnsembleMember)
+            VariableDailyDeriver(reader: GenericReaderCached(reader: $0, gridCells: options.gridCells), countEnsembleMember: countEnsembleMember)
         }
     }
 }

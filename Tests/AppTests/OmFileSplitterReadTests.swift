@@ -100,6 +100,55 @@ import Testing
         #expect(try #require(options.decodedChunks).bytes > 0)
     }
 
+    /// Readers of the same grid cell share series until the last one is released. Results match readers without sharing
+    @Test func readersShareGridCellSeries() async throws {
+        let written = try await writeTestData()
+        defer { written.remove() }
+        var options = try GenericReaderOptions()
+        options.gridCells = GridCellSeriesPool()
+        let times = [
+            TimerangeDt(start: written.time.range.lowerBound, nTime: 24, dtSeconds: 900).toSettings(),
+            TimerangeDt(start: written.time.range.lowerBound, nTime: 12, dtSeconds: 3600).toSettings()
+        ]
+        func makeReader(_ position: Int, _ options: GenericReaderOptions) async throws -> GenericReaderCached<SplitterTestDomain, SplitterTestVariable> {
+            GenericReaderCached(reader: try await GenericReader(domain: domain, position: position, options: options), gridCells: options.gridCells)
+        }
+        let first = try await makeReader(4, options)
+        let second = try await makeReader(4, options)
+        let other = try await makeReader(5, options)
+        let single = try await makeReader(4, try GenericReaderOptions())
+        for time in times {
+            let expected = try await single.get(variable: written.variable, time: time)
+            for reader in [first, second] {
+                let result = try await reader.get(variable: written.variable, time: time)
+                #expect(result.data.map(\.bitPattern) == expected.data.map(\.bitPattern))
+                #expect(result.unit == expected.unit)
+            }
+        }
+        // The cell holds the series until its last user releases it
+        typealias Cached = GenericReaderCached<SplitterTestDomain, SplitterTestVariable>
+        let pool = try #require(options.gridCells)
+        let cell = pool.register(.init(
+            reader: ObjectIdentifier(Cached.self),
+            domain: domain.domainRegistry,
+            position: 4,
+            latitude: first.modelLat.bitPattern,
+            longitude: first.modelLon.bitPattern
+        ), seriesKey: Cached.VariableAndTime.self)
+        let key = Cached.VariableAndTime(variable: written.variable, time: times[1])
+        #expect(cell.get(key)?.unit == .celsius)
+        first.releaseCache()
+        second.releaseCache()
+        // Releasing twice does not remove another user
+        second.releaseCache()
+        #expect(cell.get(key) != nil)
+        cell.release()
+        #expect(cell.get(key) == nil)
+        // A reader in another cell does not see this cell
+        let otherData = try await other.get(variable: written.variable, time: times[1])
+        #expect(otherData.data.map(\.bitPattern) == written.expected(location: 5, time: times[1].time).map(\.bitPattern))
+    }
+
     @Test func decodedChunkCacheIsBounded() {
         let cache = DecodedChunkCache(maxBytes: 4000)
         func key(_ i: Int) -> DecodedChunkCache.Key {

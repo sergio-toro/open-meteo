@@ -192,23 +192,29 @@ struct GenericReader<Domain: GenericDomain, Variable: GenericVariable>: GenericR
         return try await omFileSplitter.readIfPresent(variable: variable, location: position..<position + 1, level: time.ensembleMemberLevel, time: time, run: run)
     }
     
-    /// Scale and apply elevation correction. Must be done after temporal interpolation to preserve scaling
-    private func scale(data: consuming [Float], isElevationCorrectable: Bool, unit: SiUnit) -> DataAndUnit {
+    /// Scale units. Must be done after temporal interpolation to preserve scaling
+    private func scale(data: consuming [Float], unit: SiUnit) -> DataAndUnit {
         if unit == .pascal {
             return DataAndUnit(data.map({ $0 / 100 }), .hectopascal)
-        }
-
-        if isElevationCorrectable && unit == .celsius && !modelElevation.numeric.isNaN && !targetElevation.isNaN && targetElevation != modelElevation.numeric {
-            for i in data.indices {
-                // correct temperature by 0.65° per 100 m elevation
-                data[i] += (modelElevation.numeric - targetElevation) * 0.0065
-            }
         }
         return DataAndUnit(data, unit)
     }
 
-    /// Read data and interpolate if required
-    func readAndInterpolate(variable: Variable, time: TimerangeDtAndSettings) async throws -> DataAndUnit {
+    /// Correct temperature by 0.65° per 100 m between the grid cell and the target elevation
+    func correctElevation(_ data: DataAndUnit, isElevationCorrectable: Bool) -> DataAndUnit {
+        guard isElevationCorrectable && data.unit == .celsius && !modelElevation.numeric.isNaN && !targetElevation.isNaN && targetElevation != modelElevation.numeric else {
+            return data
+        }
+        var corrected = data.data
+        for i in corrected.indices {
+            corrected[i] += (modelElevation.numeric - targetElevation) * 0.0065
+        }
+        return DataAndUnit(corrected, data.unit)
+    }
+
+    /// Read data, interpolate and scale. Same as `get`, but without elevation correction.
+    /// The result only depends on the grid cell, not on the target elevation of the location
+    func readAndInterpolateGridCell(variable: Variable, time: TimerangeDtAndSettings) async throws -> DataAndUnit {
         guard variable.supportsTimeRange(time.time) else {
             return DataAndUnit(Array(repeating: .nan, count: time.time.count), variable.unit)
         }
@@ -220,7 +226,7 @@ struct GenericReader<Domain: GenericDomain, Variable: GenericVariable>: GenericR
             guard let data = try await readRaw(variable: variable, time: time) else {
                 return missing
             }
-            return scale(data: data, isElevationCorrectable: variable.isElevationCorrectable, unit: variable.unit)
+            return scale(data: data, unit: variable.unit)
         }
         let interpolationType = variable.interpolation
 
@@ -231,7 +237,7 @@ struct GenericReader<Domain: GenericDomain, Variable: GenericVariable>: GenericR
                 return missing
             }
             let aggregated = data.aggregate(type: interpolationType, timeOld: timeRead, timeNew: time.time)
-            return scale(data: aggregated, isElevationCorrectable: variable.isElevationCorrectable, unit: variable.unit)
+            return scale(data: aggregated, unit: variable.unit)
         }
 
         // Interpolate data
@@ -240,7 +246,13 @@ struct GenericReader<Domain: GenericDomain, Variable: GenericVariable>: GenericR
             return missing
         }
         let interpolated = data.interpolate(type: interpolationType, timeOld: timeLow, timeNew: time.time, latitude: modelLat, longitude: modelLon, scalefactor: variable.scalefactor)
-        return scale(data: interpolated, isElevationCorrectable: variable.isElevationCorrectable, unit: variable.unit)
+        return scale(data: interpolated, unit: variable.unit)
+    }
+
+    /// Read data and interpolate if required
+    func readAndInterpolate(variable: Variable, time: TimerangeDtAndSettings) async throws -> DataAndUnit {
+        let data = try await readAndInterpolateGridCell(variable: variable, time: time)
+        return correctElevation(data, isElevationCorrectable: variable.isElevationCorrectable)
     }
 
     func get(variable: Variable, time: TimerangeDtAndSettings) async throws -> DataAndUnit {

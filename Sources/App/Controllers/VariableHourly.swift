@@ -622,7 +622,7 @@ extension GenericDomain {
     func makeDerivedHourly<Variable: GenericVariable>(variableType: Variable.Type, lat: Float, lon: Float, elevation: Float, mode: GridSelectionMode, options: GenericReaderOptions) async throws -> (some GenericReaderOptionalProtocol<ForecastVariable>)? {
         let reader = try await GenericReader<Self, Variable>(domain: self, lat: lat, lon: lon, elevation: elevation, mode: mode, options: options)
         return reader.map {
-            VariableHourlyDeriver(reader: GenericReaderCached(reader: $0), options: options, domainRegistry: domainRegistry)
+            VariableHourlyDeriver(reader: GenericReaderCached(reader: $0, gridCells: options.gridCells), options: options, domainRegistry: domainRegistry)
         }
     }
 
@@ -656,7 +656,7 @@ extension GenericDomain {
     /// Construct a cached hourly deriver at a known grid position.
     func makeDerivedHourly<Variable: GenericVariable>(variableType: Variable.Type, position: Int, modelCoordinates: (latitude: Float, longitude: Float)? = nil, options: GenericReaderOptions) async throws -> some GenericReaderOptionalProtocol<ForecastVariable> {
         let reader = try await GenericReader<Self, Variable>(domain: self, position: position, modelCoordinates: modelCoordinates, options: options)
-        return VariableHourlyDeriver(reader: GenericReaderCached(reader: reader), options: options, domainRegistry: domainRegistry)
+        return VariableHourlyDeriver(reader: GenericReaderCached(reader: reader, gridCells: options.gridCells), options: options, domainRegistry: domainRegistry)
     }
 }
 

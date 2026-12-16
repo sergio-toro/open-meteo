@@ -5,6 +5,8 @@ final class GenericReaderCached<Domain: GenericDomain, Variable: GenericVariable
     private var cache: [VariableAndTime: DataAndUnit]
     private var prefetched: Set<VariableAndTime>
     let reader: GenericReader<Domain, Variable>
+    /// Series shared with readers of other locations in the same grid cell. Nil once released
+    private var gridCell: GridCellSeries<VariableAndTime>?
 
     /// Used as key for cache
     struct VariableAndTime: Hashable {
@@ -41,8 +43,16 @@ final class GenericReaderCached<Domain: GenericDomain, Variable: GenericVariable
         return reader.modelDtSeconds
     }
 
-    public init(reader: GenericReader<Domain, Variable>) {
+    /// - Parameter gridCells: Share series with the readers of other locations of the same request that resolve to the same grid cell
+    public init(reader: GenericReader<Domain, Variable>, gridCells: GridCellSeriesPool? = nil) {
         self.reader = reader
+        self.gridCell = gridCells?.register(.init(
+            reader: ObjectIdentifier(Self.self),
+            domain: reader.domain.domainRegistry,
+            position: reader.position,
+            latitude: reader.modelLat.bitPattern,
+            longitude: reader.modelLon.bitPattern
+        ), seriesKey: VariableAndTime.self)
         self.cache = .init()
         self.prefetched = .init()
     }
@@ -51,7 +61,20 @@ final class GenericReaderCached<Domain: GenericDomain, Variable: GenericVariable
         if let value = cache[VariableAndTime(variable: variable, time: time)] {
             return value
         }
-        let data = try await reader.get(variable: variable, time: time)
+        let data: DataAndUnit
+        if let gridCell, gridCell.isShared {
+            let key = VariableAndTime(variable: variable, time: time)
+            let cellData: DataAndUnit
+            if let shared = gridCell.get(key) {
+                cellData = shared
+            } else {
+                cellData = try await reader.readAndInterpolateGridCell(variable: variable, time: time)
+                gridCell.insert(key, cellData)
+            }
+            data = reader.correctElevation(cellData, isElevationCorrectable: variable.isElevationCorrectable)
+        } else {
+            data = try await reader.get(variable: variable, time: time)
+        }
         cache[VariableAndTime(variable: variable, time: time)] = data
         return data
     }
@@ -60,6 +83,8 @@ final class GenericReaderCached<Domain: GenericDomain, Variable: GenericVariable
     func releaseCache() {
         cache.removeAll()
         prefetched.removeAll()
+        gridCell?.release()
+        gridCell = nil
     }
 
     func getStatic(type: ReaderStaticVariable) async throws -> Float? {

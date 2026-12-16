@@ -29,6 +29,9 @@ struct GenericReaderOptions {
     /// Decoded chunks shared by the readers of one request. Set it per request: options may be shared by concurrent tasks.
     var decodedChunks: DecodedChunkCache? = nil
 
+    /// Series shared by the locations of one request in the same grid cell. Set it per request, like `decodedChunks`
+    var gridCells: GridCellSeriesPool? = nil
+
     func validateRun(domain: any GenericDomain) async throws {
         guard let run else { return }
         guard try await domain.isRunAvailable(run: run.toTimestamp()) else {
