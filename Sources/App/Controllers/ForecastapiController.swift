@@ -452,12 +452,15 @@ struct SpecialisedHourlyReader: GenericReaderOptionalProtocol {
     let modelElevation: ElevationOrSea
     let targetElevation: Float
     let modelDtSeconds: Int
+    let hasStoredData: Bool
     private let getStaticFn: (ReaderStaticVariable) async throws -> Float?
     private let getFn: (ForecastVariable, TimerangeDtAndSettings) async throws -> DataAndUnit?
     private let prefetchDataFn: (ForecastVariable, TimerangeDtAndSettings) async throws -> Bool
 
+    /// Set `hasStoredData` to false if the domain of `reader` stores no time series
     @inline(__always)
-    init<Reader: GenericReaderOptionalProtocol>(_ reader: Reader) where Reader.VariableOpt == ForecastVariable {
+    init<Reader: GenericReaderOptionalProtocol>(_ reader: Reader, hasStoredData: Bool = true) where Reader.VariableOpt == ForecastVariable {
+        self.hasStoredData = hasStoredData
         modelLat = reader.modelLat
         modelLon = reader.modelLon
         modelElevation = reader.modelElevation
@@ -1231,7 +1234,9 @@ enum MultiDomains: String, RawRepresentableString, CaseIterable, Sendable {
             private static func makeDomainSource<Domain: GenericDomain, Variable: GenericVariable>(_ domain: Domain, _ variable: Variable.Type) -> Source {
                 return .singleDomain(domain, variable) { lat, lon, elevation, mode, options in
                     guard let reader = try await domain.makeDerivedHourly(variableType: variable, lat: lat, lon: lon, elevation: elevation, mode: mode, options: options) else { return nil }
-                    return (SpecialisedHourlyReader(reader), reader.resolvedTargetElevation)
+                    // Seamless models list domains that a server may not synchronise. Runs are read from other directories.
+                    let hasStoredData = options.run != nil ? true : await OmFileSystemManager.instance.storesSeries(domain: domain.domainRegistry)
+                    return (SpecialisedHourlyReader(reader, hasStoredData: hasStoredData), reader.resolvedTargetElevation)
                 }
             }
 

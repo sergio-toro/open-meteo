@@ -31,6 +31,9 @@ final class OmFileSystemManager: Sendable {
     /// Parallel requests otherwise queue on the shared root and domain directory actors for every read.
     private let localSeriesCache = Mutex<[LocalSeriesKey: LocalSeriesEntry]>([:])
 
+    /// Recent answers of `storesSeries(domain:)`. Only used without a remote file system.
+    private let localDomainCache = Mutex<[DomainRegistry: LocalDomainEntry]>([:])
+
     /// How long a local series lookup is reused. Directories are only revalidated every 5 to 10 seconds anyway.
     private let localSeriesCacheNanoseconds: UInt64
 
@@ -150,6 +153,31 @@ extension OmFileSystemManager {
             $0[key] = entry
         }
         return local.map { SeriesDirectory(local: $0, remote: nil) }
+    }
+
+    /// False if the local directory of this domain holds no time series, only static files or nothing.
+    /// Readers of such a domain only return missing values. Always true with a remote file system.
+    /// A new domain is seen after at most the lifetime of a local series lookup.
+    func storesSeries(domain: DomainRegistry) async -> Bool {
+        guard remoteFileSystem == nil else {
+            return true
+        }
+        let now = DispatchTime.now().uptimeNanoseconds
+        if let entry = localDomainCache.withLock({ $0[domain] }), now < entry.validUntil {
+            return entry.storesSeries
+        }
+        let directory = await localFileSystem.getDirectory(name: "data")?.getDirectory(name: domain.rawValue)
+        let storesSeries = await directory?.hasDirectory(otherThan: "static") ?? false
+        localDomainCache.withLock {
+            $0[domain] = LocalDomainEntry(storesSeries: storesSeries, validUntil: now + localSeriesCacheNanoseconds)
+        }
+        return storesSeries
+    }
+
+    struct LocalDomainEntry {
+        let storesSeries: Bool
+        /// Uptime in nanoseconds
+        let validUntil: UInt64
     }
 
     /// Drop expired local series lookups, so they do not keep replaced directories open.
