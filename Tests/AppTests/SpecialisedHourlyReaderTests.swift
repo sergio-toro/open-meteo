@@ -27,6 +27,15 @@ import Testing
         }
     }
 
+    @Test func selectedVariableTypesAreSpecialised() {
+        #expect(MeteoFranceVariable.self is any SpecialisedReaderVariable.Type)
+        #expect(IconVariable.self is any SpecialisedReaderVariable.Type)
+        #expect(MeteoSwissVariable.self is any SpecialisedReaderVariable.Type)
+        #expect(EcmwfIfsVariable.self is any SpecialisedReaderVariable.Type)
+        #expect(!(GemVariable.self is any SpecialisedReaderVariable.Type))
+        #expect(!(ProbabilityVariable.self is any SpecialisedReaderVariable.Type))
+    }
+
     @Test func forwardsToWrappedReader() async throws {
         let reader = SpecialisedHourlyReader(EchoReader())
         #expect(reader.modelLat == 46.5)
