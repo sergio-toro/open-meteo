@@ -41,6 +41,12 @@ final class OmFileSystemManager: Sendable {
     /// Upper bound of cached lookups. Expired entries are removed by the background task.
     static let localSeriesCacheMaxEntries = 10_000
 
+    /// Recent answers of `storesSeries(domain:)`. Only used without a remote file system.
+    private let localDomainCache = Mutex<[DomainRegistry: LocalDomainEntry]>([:])
+
+    /// How long an answer of `storesSeries(domain:)` is reused. Directories are only revalidated every 5 to 10 seconds anyway.
+    private let localDomainCacheNanoseconds: UInt64
+
     private init() {
         /// Make om root directory with data, data_run and data_spatial
         var directories = [String: OmFileSystemLocal.Directory]()
@@ -57,12 +63,39 @@ final class OmFileSystemManager: Sendable {
             OmFileSystemS3(server: S3ServerHealth(client: .sharedRemoteData, logger: .init(label: "RemoteData"), servers: $0))
         }
         self.localSeriesCacheNanoseconds = 1_000_000_000
+        self.localDomainCacheNanoseconds = 1_000_000_000
     }
     
-    init(localFileSystem: OmFileSystemLocal.Directory, remoteFileSystem: OmFileSystemS3?, localSeriesCacheNanoseconds: UInt64 = 1_000_000_000) {
+    init(localFileSystem: OmFileSystemLocal.Directory, remoteFileSystem: OmFileSystemS3?, localSeriesCacheNanoseconds: UInt64 = 1_000_000_000, localDomainCacheNanoseconds: UInt64 = 1_000_000_000) {
         self.localFileSystem = localFileSystem
         self.remoteFileSystem = remoteFileSystem
         self.localSeriesCacheNanoseconds = localSeriesCacheNanoseconds
+        self.localDomainCacheNanoseconds = localDomainCacheNanoseconds
+    }
+
+    /// False if the local directory of this domain holds no time series, only static files or nothing.
+    /// Readers of such a domain only return missing values. Always true with a remote file system.
+    /// A new series directory is seen after at most one second.
+    func storesSeries(domain: DomainRegistry) async -> Bool {
+        guard remoteFileSystem == nil else {
+            return true
+        }
+        let now = DispatchTime.now().uptimeNanoseconds
+        if let entry = localDomainCache.withLock({ $0[domain] }), now < entry.validUntil {
+            return entry.storesSeries
+        }
+        let directory = await localFileSystem.getDirectory(name: "data")?.getDirectory(name: domain.rawValue)
+        let storesSeries = await directory?.hasDirectory(otherThan: "static") ?? false
+        localDomainCache.withLock {
+            $0[domain] = LocalDomainEntry(storesSeries: storesSeries, validUntil: now + localDomainCacheNanoseconds)
+        }
+        return storesSeries
+    }
+
+    struct LocalDomainEntry {
+        let storesSeries: Bool
+        /// Uptime in nanoseconds
+        let validUntil: UInt64
     }
 
     func getDirectoryContents(path: String, localOnly: Bool) async throws -> (directories: Set<String>, files: [String: (lastModified: Timestamp, size: Int64)])? {
