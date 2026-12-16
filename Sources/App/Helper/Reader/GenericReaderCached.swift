@@ -48,11 +48,15 @@ final class GenericReaderCached<Domain: GenericDomain, Variable: GenericVariable
     }
 
     func get(variable: Variable, time: TimerangeDtAndSettings) async throws -> DataAndUnit {
-        if let value = cache[VariableAndTime(variable: variable, time: time)] {
+        let key = VariableAndTime(variable: variable, time: time)
+        if cache.isEmpty {
+            // Typical requests read tens of variables: avoid growing in steps of two
+            cache.reserveCapacity(48)
+        } else if let value = cache[key] {
             return value
         }
         let data = try await reader.get(variable: variable, time: time)
-        cache[VariableAndTime(variable: variable, time: time)] = data
+        cache[key] = data
         return data
     }
 

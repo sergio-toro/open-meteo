@@ -179,6 +179,11 @@ extension OmFileSystemManager {
         let variable: String
         let ensembleMember: Int
         let previousDay: Int
+
+        func hash(into hasher: inout Hasher) {
+            hasher.combine(variable)
+            hasher.combine(domain.discriminator &+ ensembleMember &* 4096 &+ previousDay &<< 32)
+        }
     }
 
     typealias LocalSeries = (index: OmFileSeriesIndex<OmFileSystemLocal.File>, directory: OmFileSystemLocal.Directory)
@@ -302,5 +307,12 @@ extension OmFileSystemLocal.File {
         try await withRetry(in: directory) { file in
             try await fn(file.getPayload(ofType: T.self, in: directory))
         }
+    }
+}
+
+extension DomainRegistry {
+    /// Payload-free enums are stored as their discriminator. Used for hashing only
+    fileprivate var discriminator: Int {
+        withUnsafeBytes(of: self) { $0.reduce(0) { $0 << 8 | Int($1) } }
     }
 }

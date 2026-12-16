@@ -18,6 +18,11 @@ final class DecodedChunkCache: Sendable {
         let segmentStart: Int
         /// Time steps read from the file
         let fileTime: Range<Int>
+
+        func hash(into hasher: inout Hasher) {
+            hasher.combine(variable)
+            hasher.combine(segmentStart &+ timeChunk &<< 36 &+ fileTime.lowerBound &<< 24 &+ ensembleMember &<< 56 &+ previousDay &<< 20)
+        }
     }
 
     private struct State {
