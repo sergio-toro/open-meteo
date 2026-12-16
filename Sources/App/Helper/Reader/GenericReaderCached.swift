@@ -55,6 +55,13 @@ final class GenericReaderCached<Domain: GenericDomain, Variable: GenericVariable
         cache[VariableAndTime(variable: variable, time: time)] = data
         return data
     }
+
+    /// Free all cached series. Called once a location is written to keep memory low for requests with many locations
+    func releaseCache() {
+        cache.removeAll()
+        prefetched.removeAll()
+    }
+
     func getStatic(type: ReaderStaticVariable) async throws -> Float? {
         return try await reader.getStatic(type: type)
     }

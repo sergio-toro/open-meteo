@@ -47,6 +47,32 @@ import Testing
         try await cached.prefetchData(variable: .wind_u_component_10m, time: time)
         #expect(CountingVariable.supportsCalls.load(ordering: .relaxed) == callsAfterGet)
     }
+
+    @Test func releaseCacheForgetsReadsAndPrefetches() async throws {
+        CountingVariable.supportsCalls.store(0, ordering: .relaxed)
+        let raw = try await GenericReader<PrefetchFixtureDomain, CountingVariable>(
+            domain: PrefetchFixtureDomain(),
+            position: 0,
+            options: try GenericReaderOptions()
+        )
+        let cached = GenericReaderCached(reader: raw)
+        let time = TimerangeDt(start: Timestamp(2026, 12, 15, 0), nTime: 6, dtSeconds: 3600).toSettings()
+
+        let first = try await cached.get(variable: .wind_u_component_10m, time: time)
+        try await cached.prefetchData(variable: .wind_v_component_10m, time: time)
+        let callsBeforeRelease = CountingVariable.supportsCalls.load(ordering: .relaxed)
+        _ = try await cached.get(variable: .wind_u_component_10m, time: time)
+        try await cached.prefetchData(variable: .wind_v_component_10m, time: time)
+        #expect(CountingVariable.supportsCalls.load(ordering: .relaxed) == callsBeforeRelease)
+
+        // After a release both are read from the underlying reader again, with the same result
+        cached.releaseCache()
+        let second = try await cached.get(variable: .wind_u_component_10m, time: time)
+        try await cached.prefetchData(variable: .wind_v_component_10m, time: time)
+        #expect(CountingVariable.supportsCalls.load(ordering: .relaxed) == callsBeforeRelease + 2)
+        #expect(first.unit == second.unit)
+        #expect(first.data.count == second.data.count)
+    }
 }
 
 private struct PrefetchFixtureDomain: GenericDomain {

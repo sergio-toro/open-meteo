@@ -56,6 +56,10 @@ struct GenericReaderOptions {
 }
 
 extension GenericReaderDerived {
+    func releaseCache() {
+        reader.releaseCache()
+    }
+
     var modelLat: Float {
         reader.modelLat
     }
