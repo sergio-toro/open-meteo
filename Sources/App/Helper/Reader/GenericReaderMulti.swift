@@ -90,6 +90,8 @@ struct GenericReaderMultiSameType<Variable: GenericVariableMixable>: GenericRead
     let reader: [any GenericReaderOptionalProtocol<Variable>]
     let prefetchAllReaders: Bool
     let smoothTransitions: Bool
+    /// Readers whose domain stores time series, highest priority first. Nil if every reader stores data.
+    private let readersWithStoredData: [any GenericReaderOptionalProtocol<Variable>]?
 
     init(
         reader: [any GenericReaderOptionalProtocol<Variable>],
@@ -99,6 +101,8 @@ struct GenericReaderMultiSameType<Variable: GenericVariableMixable>: GenericRead
         self.reader = reader
         self.prefetchAllReaders = prefetchAllReaders
         self.smoothTransitions = smoothTransitions
+        let withData = reader.reversed().filter { $0.hasStoredData }
+        self.readersWithStoredData = withData.count < reader.count && !withData.isEmpty ? withData : nil
     }
 
     var modelLat: Float {
@@ -146,10 +150,22 @@ struct GenericReaderMultiSameType<Variable: GenericVariableMixable>: GenericRead
     }
 
     func get(variable: Variable, time: TimerangeDtAndSettings) async throws -> DataAndUnit? {
+        // Domains without time series contribute nil or only missing values, which do not change the combined result.
+        // Seamless models often list several of them. If no reader with data returns anything, read all of them:
+        // the result then keeps the unit of the highest priority reader as before.
+        if let readersWithStoredData, variable.requiresStoredData,
+           let result = try await get(variable: variable, time: time, readers: readersWithStoredData) {
+            return result
+        }
+        return try await get(variable: variable, time: time, readers: reader.reversed())
+    }
+
+    /// Combine readers in the given order, highest priority first
+    private func get<Readers: Sequence<any GenericReaderOptionalProtocol<Variable>>>(variable: Variable, time: TimerangeDtAndSettings, readers: Readers) async throws -> DataAndUnit? {
         // Last reader return highest resolution data. therefore reverse iteration
         // Integrate now lower resolution models
         var result: DataAndUnit?
-        for r in reader.reversed() {
+        for r in readers {
             guard let d = try await r.get(variable: variable, time: time) else {
                 continue
             }

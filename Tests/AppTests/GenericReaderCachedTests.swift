@@ -73,6 +73,34 @@ import Testing
         #expect(first.unit == second.unit)
         #expect(first.data.count == second.data.count)
     }
+
+    @Test func firstReadIsCachedLikeLaterReads() async throws {
+        CountingVariable.supportsCalls.store(0, ordering: .relaxed)
+        let raw = try await GenericReader<PrefetchFixtureDomain, CountingVariable>(
+            domain: PrefetchFixtureDomain(),
+            position: 0,
+            options: try GenericReaderOptions()
+        )
+        let cached = GenericReaderCached(reader: raw)
+        let time = TimerangeDt(start: Timestamp(2026, 12, 15, 0), nTime: 6, dtSeconds: 3600).toSettings()
+        let other = TimerangeDt(start: Timestamp(2026, 12, 15, 0), nTime: 6, dtSeconds: 3600).toSettings(ensembleMember: 1)
+
+        // The first read of an empty cache and later reads are both stored
+        _ = try await cached.get(variable: .wind_u_component_10m, time: time)
+        _ = try await cached.get(variable: .wind_u_component_10m, time: time)
+        #expect(CountingVariable.supportsCalls.load(ordering: .relaxed) == 1)
+        _ = try await cached.get(variable: .wind_v_component_10m, time: time)
+        _ = try await cached.get(variable: .wind_u_component_10m, time: other)
+        _ = try await cached.get(variable: .wind_v_component_10m, time: time)
+        _ = try await cached.get(variable: .wind_u_component_10m, time: other)
+        #expect(CountingVariable.supportsCalls.load(ordering: .relaxed) == 3)
+
+        // Same after releasing the cache of a written location
+        cached.releaseCache()
+        _ = try await cached.get(variable: .wind_u_component_10m, time: time)
+        _ = try await cached.get(variable: .wind_u_component_10m, time: time)
+        #expect(CountingVariable.supportsCalls.load(ordering: .relaxed) == 4)
+    }
 }
 
 private struct PrefetchFixtureDomain: GenericDomain {

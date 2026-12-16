@@ -7,6 +7,7 @@ import Synchronization
 /// Entries are removed in insertion order once `maxBytes` is exceeded.
 ///
 /// Create one cache per request. Locations of a request are read one after another, but the cache is thread safe.
+/// It also keeps the series directory of each variable read by the request, see `series(_:)`.
 final class DecodedChunkCache: Sendable {
     struct Key: Hashable {
         let domain: DomainRegistry
@@ -18,6 +19,12 @@ final class DecodedChunkCache: Sendable {
         let segmentStart: Int
         /// Time steps read from the file
         let fileTime: Range<Int>
+
+        /// Looked up for every location and variable. Combine the integers into one value; equality compares every field.
+        func hash(into hasher: inout Hasher) {
+            hasher.combine(variable)
+            hasher.combine(domain.caseIndex &+ (ensembleMember &+ previousDay &<< 8) &<< 8 &+ segmentStart &<< 24 &+ timeChunk &<< 48 &+ fileTime.lowerBound &* 31 &+ fileTime.upperBound &* 1021)
+        }
     }
 
     private struct State {
@@ -66,5 +73,63 @@ final class DecodedChunkCache: Sendable {
     /// Number of bytes currently held
     var bytes: Int {
         state.withLock { $0.bytes }
+    }
+
+    /// File name and series directory of a variable, resolved once per request.
+    /// Locations of a request then read one version of each directory listing, and parallel requests do not
+    /// all queue on the lock of the shared lookup in `OmFileSystemManager`.
+    struct ResolvedSeries: @unchecked Sendable {
+        /// Name of the series directory, `omFileName.file` of the variable
+        let file: String
+        /// Nil if no file stores this series
+        let directory: OmFileSystemManager.SeriesDirectory?
+    }
+
+    struct SeriesKey<Variable: Hashable>: Hashable {
+        let domain: DomainRegistry
+        let variable: Variable
+        let ensembleMember: Int
+        let previousDay: Int
+
+        func hash(into hasher: inout Hasher) {
+            hasher.combine(variable)
+            hasher.combine(domain.caseIndex &+ ensembleMember &<< 16 &+ previousDay &<< 32)
+        }
+    }
+
+    /// Resolved series of one variable type. Only accessed while holding `seriesTables`.
+    private final class SeriesTable<Variable: Hashable>: @unchecked Sendable {
+        var entries = [SeriesKey<Variable>: ResolvedSeries]()
+    }
+
+    /// One `SeriesTable` per variable type, so keys keep their static type and are not converted to strings
+    private let seriesTables = Mutex<[ObjectIdentifier: any AnyObject & Sendable]>([:])
+
+    func series<Variable: Hashable>(_ key: SeriesKey<Variable>) -> ResolvedSeries? {
+        seriesTables.withLock { tables in
+            guard let table = tables[ObjectIdentifier(Variable.self)] else {
+                return nil
+            }
+            return unsafeDowncast(table, to: SeriesTable<Variable>.self).entries[key]
+        }
+    }
+
+    /// Keep the first resolved series of a key. Returns the stored one.
+    func insert<Variable: Hashable>(_ key: SeriesKey<Variable>, _ series: ResolvedSeries) -> ResolvedSeries {
+        seriesTables.withLock { tables in
+            let id = ObjectIdentifier(Variable.self)
+            let table: SeriesTable<Variable>
+            if let existing = tables[id] {
+                table = unsafeDowncast(existing, to: SeriesTable<Variable>.self)
+            } else {
+                table = SeriesTable<Variable>()
+                tables[id] = table
+            }
+            if let stored = table.entries[key] {
+                return stored
+            }
+            table.entries[key] = series
+            return series
+        }
     }
 }

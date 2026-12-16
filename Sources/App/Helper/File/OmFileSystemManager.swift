@@ -31,6 +31,13 @@ final class OmFileSystemManager: Sendable {
     /// Parallel requests otherwise queue on the shared root and domain directory actors for every read.
     private let localSeriesCache = Mutex<[LocalSeriesKey: LocalSeriesEntry]>([:])
 
+    /// Recently opened static files, including missing ones. Only used without a remote file system.
+    /// Every reader of every location opens the elevation file of its domain.
+    private let localStaticFileCache = Mutex<[StaticFileKey: StaticFileEntry]>([:])
+
+    /// Recent answers of `storesSeries(domain:)`. Only used without a remote file system.
+    private let localDomainCache = Mutex<[DomainRegistry: LocalDomainEntry]>([:])
+
     /// How long a local series lookup is reused. Directories are only revalidated every 5 to 10 seconds anyway.
     private let localSeriesCacheNanoseconds: UInt64
 
@@ -152,9 +159,75 @@ extension OmFileSystemManager {
         return local.map { SeriesDirectory(local: $0, remote: nil) }
     }
 
+    /// False if the local directory of this domain holds no time series, only static files or nothing.
+    /// Readers of such a domain only return missing values. Always true with a remote file system.
+    /// A new domain is seen after at most the lifetime of a local series lookup.
+    func storesSeries(domain: DomainRegistry) async -> Bool {
+        guard remoteFileSystem == nil else {
+            return true
+        }
+        let now = DispatchTime.now().uptimeNanoseconds
+        if let entry = localDomainCache.withLock({ $0[domain] }), now < entry.validUntil {
+            return entry.storesSeries
+        }
+        let directory = await localFileSystem.getDirectory(name: "data")?.getDirectory(name: domain.rawValue)
+        let storesSeries = await directory?.hasDirectory(otherThan: "static") ?? false
+        localDomainCache.withLock {
+            $0[domain] = LocalDomainEntry(storesSeries: storesSeries, validUntil: now + localSeriesCacheNanoseconds)
+        }
+        return storesSeries
+    }
+
+    /// Reader of the elevation or soil type file of a domain. Reused for at most the lifetime of a local series lookup.
+    func getStaticFile(domain: DomainRegistry, type: ReaderStaticVariable) async -> (any OmFileReaderArrayProtocol<Float>)? {
+        let file: OmFileType
+        switch type {
+        case .soilType:
+            file = .staticFile(domain: domain, variable: "soil_type", chunk: nil)
+        case .elevation:
+            file = .staticFile(domain: domain, variable: "HSURF", chunk: nil)
+        }
+        guard remoteFileSystem == nil else {
+            return try? await get(file: file)?.reader
+        }
+        let key = StaticFileKey(domain: domain, type: type)
+        let now = DispatchTime.now().uptimeNanoseconds
+        if let entry = localStaticFileCache.withLock({ $0[key] }), now < entry.validUntil {
+            return entry.reader
+        }
+        let reader = try? await get(file: file)?.reader
+        localStaticFileCache.withLock {
+            $0[key] = StaticFileEntry(reader: reader, validUntil: now + localSeriesCacheNanoseconds)
+        }
+        return reader
+    }
+
+    struct StaticFileKey: Hashable {
+        let domain: DomainRegistry
+        let type: ReaderStaticVariable
+    }
+
+    /// An opened reader only reads its memory-mapped or cached file
+    struct StaticFileEntry: @unchecked Sendable {
+        /// Nil if the file does not exist
+        let reader: (any OmFileReaderArrayProtocol<Float>)?
+        /// Uptime in nanoseconds
+        let validUntil: UInt64
+    }
+
+    struct LocalDomainEntry {
+        let storesSeries: Bool
+        /// Uptime in nanoseconds
+        let validUntil: UInt64
+    }
+
     /// Drop expired local series lookups, so they do not keep replaced directories open.
     func removeExpiredLocalSeries(now: UInt64) {
         localSeriesCache.withLock { cache in
+            guard !cache.isEmpty else { return }
+            cache = cache.filter { now < $0.value.validUntil }
+        }
+        localStaticFileCache.withLock { cache in
             guard !cache.isEmpty else { return }
             cache = cache.filter { now < $0.value.validUntil }
         }
@@ -165,6 +238,12 @@ extension OmFileSystemManager {
         let variable: String
         let ensembleMember: Int
         let previousDay: Int
+
+        /// Hashed while holding the lock: combine the integers into one value. Equality compares every field.
+        func hash(into hasher: inout Hasher) {
+            hasher.combine(variable)
+            hasher.combine(domain.caseIndex &+ ensembleMember &<< 16 &+ previousDay &<< 32)
+        }
     }
 
     typealias LocalSeries = (index: OmFileSeriesIndex<OmFileSystemLocal.File>, directory: OmFileSystemLocal.Directory)

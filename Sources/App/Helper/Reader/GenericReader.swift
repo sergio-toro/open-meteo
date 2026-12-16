@@ -36,10 +36,15 @@ protocol GenericReaderOptionalProtocol<VariableOpt>: GenericReaderBaseProtocol {
 
     /// Free data cached by this reader. Later reads load it again
     func releaseCache()
+
+    /// False if no time series of this reader's domain is stored. Reads of variables that `requiresStoredData` then return nil or only missing values.
+    var hasStoredData: Bool { get }
 }
 
 extension GenericReaderOptionalProtocol {
     func releaseCache() {}
+
+    var hasStoredData: Bool { true }
 }
 
 extension GenericReaderProtocol {
@@ -65,6 +70,12 @@ struct TimerangeDtAndSettings: Hashable  {
     let ensembleMemberLevel: Int
 
     let previousDay: Int
+
+    /// Key of every cached read. Combine one value instead of seven; equality still compares every field.
+    func hash(into hasher: inout Hasher) {
+        let members = ensembleMember &+ ensembleMemberLevel &<< 16 &+ previousDay &<< 32
+        hasher.combine(time.range.lowerBound.timeIntervalSince1970 &+ time.range.upperBound.timeIntervalSince1970 &* 31 &+ time.dtSeconds &* 131 &+ members &<< 20)
+    }
 
     var dtSeconds: Int {
         time.dtSeconds
@@ -175,7 +186,7 @@ struct GenericReader<Domain: GenericDomain, Variable: GenericVariable>: GenericR
     func prefetchData(variable: Variable, time: TimerangeDtAndSettings) async throws {
         guard variable.supportsTimeRange(time.time) else { return }
         if time.dtSeconds == domain.dtSeconds {
-            try await omFileSplitter.willNeed(variable: variable.omFileName.file, location: position..<position + 1, level: time.ensembleMemberLevel, time: time, run: run)
+            try await omFileSplitter.willNeed(variable: variable, location: position..<position + 1, level: time.ensembleMemberLevel, time: time, run: run)
             return
         }
 
@@ -184,7 +195,7 @@ struct GenericReader<Domain: GenericDomain, Variable: GenericVariable>: GenericR
             time.time.forAggregationTo(modelDt: domain.dtSeconds, interpolation: interpolationType) :
             time.time.forInterpolationTo(modelDt: domain.dtSeconds, interpolation: interpolationType)
 
-        try await omFileSplitter.willNeed(variable: variable.omFileName.file, location: position..<position + 1, level: time.ensembleMemberLevel, time: time.with(time: timeRead), run: run)
+        try await omFileSplitter.willNeed(variable: variable, location: position..<position + 1, level: time.ensembleMemberLevel, time: time.with(time: timeRead), run: run)
     }
 
     /// Read. Returns nil if the domain does not store this variable for the requested time
