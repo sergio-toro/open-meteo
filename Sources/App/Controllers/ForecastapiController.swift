@@ -415,6 +415,72 @@ struct WeatherApiController {
     }
 }
 
+/// Variable types whose domain readers are specialised in `DomainReaderMapping.Source.domain(_:_:)`.
+///
+/// Specialising every domain and variable type makes the release build about five times slower and the binary 40% larger,
+/// so only the types of the heavily used European models opt in.
+/// Combined surface and pressure variables opt in through their surface variable type.
+protocol SpecialisedReaderVariable: GenericVariable {}
+
+extension SurfaceAndPressureVariable: SpecialisedReaderVariable
+where Surface: SpecialisedReaderVariable, Pressure: GenericVariable {}
+
+extension SurfacePressureAndHeightVariable: SpecialisedReaderVariable
+where Surface: SpecialisedReaderVariable, Pressure: GenericVariable, Height: GenericVariable {}
+
+extension ChmiSurfaceVariable: SpecialisedReaderVariable {}
+extension DmiSurfaceVariable: SpecialisedReaderVariable {}
+extension EcmwfEcdpsIfsVariable: SpecialisedReaderVariable {}
+extension EcmwfIfsVariable: SpecialisedReaderVariable {}
+extension IconModelLevelVariable: SpecialisedReaderVariable {}
+extension IconSurfaceVariable: SpecialisedReaderVariable {}
+extension ItaliaMeteoArpaeSurfaceVariable: SpecialisedReaderVariable {}
+extension KnmiSurfaceVariable: SpecialisedReaderVariable {}
+extension MeteoFranceSurfaceVariable: SpecialisedReaderVariable {}
+extension MeteoSwissSurfaceVariable: SpecialisedReaderVariable {}
+
+/// Type-erased hourly reader that forwards through closures created where the reader type is concrete.
+///
+/// Calling a reader through `any GenericReaderOptionalProtocol` uses the protocol witness of the generic reader type,
+/// which runs unspecialised generic code for the whole read and derivation path. The closures here are created in a
+/// context where the reader type is known, so the compiler specialises that path for each domain and variable type.
+struct SpecialisedHourlyReader: GenericReaderOptionalProtocol {
+    typealias VariableOpt = ForecastVariable
+
+    let modelLat: Float
+    let modelLon: Float
+    let modelElevation: ElevationOrSea
+    let targetElevation: Float
+    let modelDtSeconds: Int
+    private let getStaticFn: (ReaderStaticVariable) async throws -> Float?
+    private let getFn: (ForecastVariable, TimerangeDtAndSettings) async throws -> DataAndUnit?
+    private let prefetchDataFn: (ForecastVariable, TimerangeDtAndSettings) async throws -> Bool
+
+    @inline(__always)
+    init<Reader: GenericReaderOptionalProtocol>(_ reader: Reader) where Reader.VariableOpt == ForecastVariable {
+        modelLat = reader.modelLat
+        modelLon = reader.modelLon
+        modelElevation = reader.modelElevation
+        targetElevation = reader.targetElevation
+        modelDtSeconds = reader.modelDtSeconds
+        getStaticFn = { try await reader.getStatic(type: $0) }
+        getFn = { try await reader.get(variable: $0, time: $1) }
+        prefetchDataFn = { try await reader.prefetchData(variable: $0, time: $1) }
+    }
+
+    func getStatic(type: ReaderStaticVariable) async throws -> Float? {
+        try await getStaticFn(type)
+    }
+
+    func get(variable: ForecastVariable, time: TimerangeDtAndSettings) async throws -> DataAndUnit? {
+        try await getFn(variable, time)
+    }
+
+    func prefetchData(variable: ForecastVariable, time: TimerangeDtAndSettings) async throws -> Bool {
+        try await prefetchDataFn(variable, time)
+    }
+}
+
 struct MultiDomainsReader: ModelFlatbufferSerialisable {
     typealias HourlyVariable = ForecastVariable
     
@@ -1086,7 +1152,7 @@ enum MultiDomains: String, RawRepresentableString, CaseIterable, Sendable {
                 options: options,
                 domainRegistry: derivationDomain.domainRegistry
             )
-            return (reader, resolvedElevation)
+            return (SpecialisedHourlyReader(reader), resolvedElevation)
         }
     }
 
@@ -1122,7 +1188,7 @@ enum MultiDomains: String, RawRepresentableString, CaseIterable, Sendable {
                 options: options,
                 domainRegistry: primary.0.domainRegistry
             )
-            return (reader, resolvedElevation)
+            return (SpecialisedHourlyReader(reader), resolvedElevation)
         }
     }
 
@@ -1131,19 +1197,49 @@ enum MultiDomains: String, RawRepresentableString, CaseIterable, Sendable {
     /// Missing runs are skipped during construction; if every primary run is missing,
     /// throw `modelRunUnavailable`. Other construction errors propagate.
     struct DomainReaderMapping {
+        /// Create sources with `domain(_:_:)` and `mixedBeforeDerivation(_:)`. Both capture the concrete
+        /// domain, variable and group types in `makeReader`, so point reads run specialised code.
         enum Source {
+            typealias MakeReader = (_ lat: Float, _ lon: Float, _ elevation: Float, _ mode: GridSelectionMode, _ options: GenericReaderOptions) async throws -> RawReaderResult?
+
             /// Derive variables from one domain before mixing with other sources.
-            case domain(any GenericDomain, any GenericVariable.Type)
+            case singleDomain(any GenericDomain, any GenericVariable.Type, makeReader: MakeReader)
             /// Mix raw variables within the group before deriving forecast variables.
-            case mixedBeforeDerivation(any RawReaderGroupProtocol)
+            case mixedGroup(any RawReaderGroupProtocol, makeReader: MakeReader)
+
+            /// Derive variables from one domain before mixing with other sources.
+            /// Kept generic for variable types that are not `SpecialisedReaderVariable`, to limit build time and binary size.
+            @_semantics("optimize.sil.specialize.generic.never")
+            static func domain<Domain: GenericDomain, Variable: GenericVariable>(_ domain: Domain, _ variable: Variable.Type) -> Source {
+                return makeDomainSource(domain, variable)
+            }
+
+            /// Derive variables from one domain before mixing with other sources. Specialised for the domain and variable type.
+            @inline(__always)
+            static func domain<Domain: GenericDomain, Variable: SpecialisedReaderVariable>(_ domain: Domain, _ variable: Variable.Type) -> Source {
+                return makeDomainSource(domain, variable)
+            }
+
+            @inline(__always)
+            private static func makeDomainSource<Domain: GenericDomain, Variable: GenericVariable>(_ domain: Domain, _ variable: Variable.Type) -> Source {
+                return .singleDomain(domain, variable) { lat, lon, elevation, mode, options in
+                    guard let reader = try await domain.makeDerivedHourly(variableType: variable, lat: lat, lon: lon, elevation: elevation, mode: mode, options: options) else { return nil }
+                    return (SpecialisedHourlyReader(reader), reader.resolvedTargetElevation)
+                }
+            }
+
+            /// Mix raw variables within the group before deriving forecast variables.
+            @inline(__always)
+            static func mixedBeforeDerivation<Group: RawReaderGroupProtocol>(_ group: Group) -> Source {
+                return .mixedGroup(group) { lat, lon, elevation, mode, options in
+                    try await group.makeReader(selection: .point(lat: lat, lon: lon, mode: mode), elevation: elevation, options: options)
+                }
+            }
 
             func makeReader(lat: Float, lon: Float, elevation: Float, mode: GridSelectionMode, options: GenericReaderOptions) async throws -> RawReaderResult? {
                 switch self {
-                case .domain(let domain, let variable):
-                    guard let reader = try await domain.makeDerivedHourly(variableType: variable, lat: lat, lon: lon, elevation: elevation, mode: mode, options: options) else { return nil }
-                    return (reader, reader.resolvedTargetElevation)
-                case .mixedBeforeDerivation(let group):
-                    return try await group.makeReader(selection: .point(lat: lat, lon: lon, mode: mode), elevation: elevation, options: options)
+                case .singleDomain(_, _, let makeReader), .mixedGroup(_, let makeReader):
+                    return try await makeReader(lat, lon, elevation, mode, options)
                 }
             }
         }
@@ -1183,7 +1279,13 @@ enum MultiDomains: String, RawRepresentableString, CaseIterable, Sendable {
             self.requirePrimaryCoverage = requirePrimaryCoverage
         }
 
-        static func single(_ domain: any GenericDomain, _ variable: any GenericVariable.Type) -> Self {
+        @inline(__always)
+        static func single<Domain: GenericDomain, Variable: GenericVariable>(_ domain: Domain, _ variable: Variable.Type) -> Self {
+            .init(primary: [.domain(domain, variable)], gridForBoundingBoxRequests: domain)
+        }
+
+        @inline(__always)
+        static func single<Domain: GenericDomain, Variable: SpecialisedReaderVariable>(_ domain: Domain, _ variable: Variable.Type) -> Self {
             .init(primary: [.domain(domain, variable)], gridForBoundingBoxRequests: domain)
         }
 
@@ -1191,11 +1293,18 @@ enum MultiDomains: String, RawRepresentableString, CaseIterable, Sendable {
             .init(primary: primary, secondary: secondary)
         }
 
-        static func singleWithPrecipitationProbability(_ domain: any GenericDomain, _ variable: any GenericVariable.Type, precipitationProb: any GenericDomain) -> Self {
+        @inline(__always)
+        static func singleWithPrecipitationProbability<Domain: GenericDomain, Variable: GenericVariable, ProbabilityDomain: GenericDomain>(_ domain: Domain, _ variable: Variable.Type, precipitationProb: ProbabilityDomain) -> Self {
             .init(primary: [.domain(domain, variable)], secondary: [.domain(precipitationProb, ProbabilityVariable.self)], gridForBoundingBoxRequests: domain, requirePrimaryCoverage: true)
         }
 
-        static func multipleWithPrecipitationProbability(_ primary: [Source], precipitationProb: any GenericDomain) -> Self {
+        @inline(__always)
+        static func singleWithPrecipitationProbability<Domain: GenericDomain, Variable: SpecialisedReaderVariable, ProbabilityDomain: GenericDomain>(_ domain: Domain, _ variable: Variable.Type, precipitationProb: ProbabilityDomain) -> Self {
+            .init(primary: [.domain(domain, variable)], secondary: [.domain(precipitationProb, ProbabilityVariable.self)], gridForBoundingBoxRequests: domain, requirePrimaryCoverage: true)
+        }
+
+        @inline(__always)
+        static func multipleWithPrecipitationProbability<ProbabilityDomain: GenericDomain>(_ primary: [Source], precipitationProb: ProbabilityDomain) -> Self {
             .init(primary: primary, secondary: [.domain(precipitationProb, ProbabilityVariable.self)])
         }
 
@@ -2355,11 +2464,11 @@ enum MultiDomains: String, RawRepresentableString, CaseIterable, Sendable {
         let readers: [any GenericReaderOptionalProtocol<ForecastVariable>] = try await mapping.primary.asyncCompactMap { source in
             do {
                 switch source {
-                case .domain(let domain, let variable):
+                case .singleDomain(let domain, let variable, _):
                     let position = domain.domainRegistry == gridForBoundingBoxRequests.domainRegistry ? gridpoint : domain.grid.findPoint(lat: coordinate.latitude, lon: coordinate.longitude)
                     guard let position else { return nil }
                     return try await domain.makeDerivedHourly(variableType: variable, position: position, modelCoordinates: coordinate, options: options)
-                case .mixedBeforeDerivation(let group):
+                case .mixedGroup(let group, _):
                     return try await group.makeReader(selection: .outputGridCell(latitude: coordinate.latitude, longitude: coordinate.longitude), elevation: .nan, options: options)?.reader
                 }
             } catch let error as ForecastApiError {
