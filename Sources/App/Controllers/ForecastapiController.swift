@@ -327,6 +327,8 @@ struct WeatherApiController {
                 }
                 OmMetrics.recordModelRequest(models: domains, locationCount: coordinates.count)
                 let isSingleLocation = coordinates.count == 1
+                // Building the source list loads grids and allocates closures: once per request, not per location
+                let mappings = try await domains.asyncMap { try await $0.getDomainAndVariable(include15Min: include15Min) }
                 locations = try await coordinates.asyncMap { prepared in
                     let coordinates = prepared.coordinate
                     let timezone = prepared.timezone
@@ -334,11 +336,11 @@ struct WeatherApiController {
                         try params.validateSingleRunAggregationsAlignWithLocalPeriodStart(timezone: timezone)
                     }
                     let time = try params.getTimerange2(timezone: timezone, current: currentTime, forecastDaysDefault: forecastDayDefault, forecastDaysMax: forecastDaysMax, startEndDate: prepared.startEndDate, allowedRange: allowedRange, pastDaysMax: pastDaysMax)
-                    let readers: [MultiDomainsReader] = try await domains.asyncCompactMap { domain in
+                    let readers: [MultiDomainsReader] = try await zip(domains, mappings).asyncCompactMap { domain, mapping in
                         let run = (domain.useLatestRun && run == nil) ? try await domain.getDomainAndVariable()?.gridForBoundingBoxRequests?.getLatestFullRun()?.toIsoDateTime() : run
                         var options = options
                         options.run = run
-                        guard let r = try await domain.getReaders(lat: coordinates.latitude, lon: coordinates.longitude, elevation: coordinates.elevation, mode: cellSelection, options: options, biasCorrection: biasCorrection, include15Min: include15Min) else {
+                        guard let r = try await mapping != nil ? mapping!.getReaders(lat: coordinates.latitude, lon: coordinates.longitude, elevation: coordinates.elevation, mode: cellSelection, options: options) : domain.getReaders(lat: coordinates.latitude, lon: coordinates.longitude, elevation: coordinates.elevation, mode: cellSelection, options: options, biasCorrection: biasCorrection, include15Min: include15Min) else {
                             return nil
                         }
                         if isSingleLocation && domains.count == 1 && r.hourly == nil && r.daily == nil && r.weekly == nil && r.monthly == nil {

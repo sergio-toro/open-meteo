@@ -31,6 +31,7 @@ final class OmFileSystemManager: Sendable {
     /// Parallel requests otherwise queue on the shared root and domain directory actors for every read.
     private let localSeriesCache = Mutex<[LocalSeriesKey: LocalSeriesEntry]>([:])
 
+    private let localStaticCache = Mutex<[LocalSeriesKey: (file: StaticFileEntry, validUntil: UInt64)]>([:])
     private let localDomainCache = Mutex<[DomainRegistry: (present: Bool, validUntil: UInt64)]>([:])
 
     /// How long a local series lookup is reused. Directories are only revalidated every 5 to 10 seconds anyway.
@@ -154,6 +155,24 @@ extension OmFileSystemManager {
         return local.map { SeriesDirectory(local: $0, remote: nil) }
     }
 
+    /// Opened static file, reused for one second. Static files are read for every reader of every location
+    func getStaticFile(domain: DomainRegistry, variable: String) async throws -> OmFileLocalRemoteOmReader? {
+        let file = OmFileType.staticFile(domain: domain, variable: variable, chunk: nil)
+        guard remoteFileSystem == nil else { return try await get(file: file) }
+        let key = LocalSeriesKey(domain: domain, variable: variable, ensembleMember: 0, previousDay: 0)
+        let now = DispatchTime.now().uptimeNanoseconds
+        if let entry = localStaticCache.withLock({ $0[key] }), now < entry.validUntil { return entry.file.reader }
+        let reader = try await get(file: file)
+        let entry = StaticFileEntry(reader: reader)
+        localStaticCache.withLock { $0[key] = (entry, now + localSeriesCacheNanoseconds) }
+        return reader
+    }
+
+    final class StaticFileEntry: @unchecked Sendable {
+        let reader: OmFileLocalRemoteOmReader?
+        init(reader: OmFileLocalRemoteOmReader?) { self.reader = reader }
+    }
+
     /// False if no time series of this domain is stored locally, for at most one second after the first one appears.
     /// Always true with a remote file system.
     func hasLocalSeries(domain: DomainRegistry) async -> Bool {
@@ -169,6 +188,10 @@ extension OmFileSystemManager {
     /// Drop expired local series lookups, so they do not keep replaced directories open.
     func removeExpiredLocalSeries(now: UInt64) {
         localSeriesCache.withLock { cache in
+            guard !cache.isEmpty else { return }
+            cache = cache.filter { now < $0.value.validUntil }
+        }
+        localStaticCache.withLock { cache in
             guard !cache.isEmpty else { return }
             cache = cache.filter { now < $0.value.validUntil }
         }
