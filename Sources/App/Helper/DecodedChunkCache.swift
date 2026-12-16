@@ -18,6 +18,12 @@ final class DecodedChunkCache: Sendable {
         let segmentStart: Int
         /// Time steps read from the file
         let fileTime: Range<Int>
+
+        /// Looked up for every location and variable. Combine the integers into one value; equality compares every field.
+        func hash(into hasher: inout Hasher) {
+            hasher.combine(variable)
+            hasher.combine(domain.caseIndex &+ (ensembleMember &+ previousDay &<< 8) &<< 8 &+ segmentStart &<< 24 &+ timeChunk &<< 48 &+ fileTime.lowerBound &* 31 &+ fileTime.upperBound &* 1021)
+        }
     }
 
     private struct State {

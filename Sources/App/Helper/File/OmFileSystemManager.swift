@@ -165,6 +165,12 @@ extension OmFileSystemManager {
         let variable: String
         let ensembleMember: Int
         let previousDay: Int
+
+        /// Hashed while holding the lock: combine the integers into one value. Equality compares every field.
+        func hash(into hasher: inout Hasher) {
+            hasher.combine(variable)
+            hasher.combine(domain.caseIndex &+ ensembleMember &<< 16 &+ previousDay &<< 32)
+        }
     }
 
     typealias LocalSeries = (index: OmFileSeriesIndex<OmFileSystemLocal.File>, directory: OmFileSystemLocal.Directory)
