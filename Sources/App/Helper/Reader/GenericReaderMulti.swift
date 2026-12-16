@@ -90,6 +90,8 @@ struct GenericReaderMultiSameType<Variable: GenericVariableMixable>: GenericRead
     let reader: [any GenericReaderOptionalProtocol<Variable>]
     let prefetchAllReaders: Bool
     let smoothTransitions: Bool
+    /// Highest priority first, without readers of domains that store no data
+    private let withData: [any GenericReaderOptionalProtocol<Variable>]
 
     init(
         reader: [any GenericReaderOptionalProtocol<Variable>],
@@ -99,6 +101,7 @@ struct GenericReaderMultiSameType<Variable: GenericVariableMixable>: GenericRead
         self.reader = reader
         self.prefetchAllReaders = prefetchAllReaders
         self.smoothTransitions = smoothTransitions
+        self.withData = reader.reversed().filter { ($0 as? SpecialisedHourlyReader)?.hasData != false }
     }
 
     var modelLat: Float {
@@ -146,10 +149,18 @@ struct GenericReaderMultiSameType<Variable: GenericVariableMixable>: GenericRead
     }
 
     func get(variable: Variable, time: TimerangeDtAndSettings) async throws -> DataAndUnit? {
+        if withData.count < reader.count, !withData.isEmpty, let result = try await get(variable: variable, time: time, readers: withData) {
+            return result
+        }
+        // Nothing stored: readers without data still define the unit
+        return try await get(variable: variable, time: time, readers: reader.reversed())
+    }
+
+    private func get(variable: Variable, time: TimerangeDtAndSettings, readers: [any GenericReaderOptionalProtocol<Variable>]) async throws -> DataAndUnit? {
         // Last reader return highest resolution data. therefore reverse iteration
         // Integrate now lower resolution models
         var result: DataAndUnit?
-        for r in reader.reversed() {
+        for r in readers {
             guard let d = try await r.get(variable: variable, time: time) else {
                 continue
             }

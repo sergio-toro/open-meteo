@@ -227,6 +227,10 @@ public enum OmFileSystemLocal {
             }
         }
         
+        public func hasDirectory(otherThan name: String) -> Bool {
+            directories.keys.contains { $0 != name }
+        }
+
         /// Return a sub directory and update its contents
         public func getDirectory(name: String) async -> Directory? {
             guard let directory = directories[name] else {

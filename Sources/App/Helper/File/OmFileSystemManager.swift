@@ -31,6 +31,8 @@ final class OmFileSystemManager: Sendable {
     /// Parallel requests otherwise queue on the shared root and domain directory actors for every read.
     private let localSeriesCache = Mutex<[LocalSeriesKey: LocalSeriesEntry]>([:])
 
+    private let localDomainCache = Mutex<[DomainRegistry: (present: Bool, validUntil: UInt64)]>([:])
+
     /// How long a local series lookup is reused. Directories are only revalidated every 5 to 10 seconds anyway.
     private let localSeriesCacheNanoseconds: UInt64
 
@@ -150,6 +152,18 @@ extension OmFileSystemManager {
             $0[key] = entry
         }
         return local.map { SeriesDirectory(local: $0, remote: nil) }
+    }
+
+    /// False if no time series of this domain is stored locally, for at most one second after the first one appears.
+    /// Always true with a remote file system.
+    func hasLocalSeries(domain: DomainRegistry) async -> Bool {
+        guard remoteFileSystem == nil else { return true }
+        let now = DispatchTime.now().uptimeNanoseconds
+        if let entry = localDomainCache.withLock({ $0[domain] }), now < entry.validUntil { return entry.present }
+        let directory = await localFileSystem.getDirectory(name: "data")?.getDirectory(name: domain.rawValue)
+        let present = await directory?.hasDirectory(otherThan: "static") ?? false
+        localDomainCache.withLock { $0[domain] = (present, now + localSeriesCacheNanoseconds) }
+        return present
     }
 
     /// Drop expired local series lookups, so they do not keep replaced directories open.
