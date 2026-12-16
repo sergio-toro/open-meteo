@@ -119,4 +119,29 @@ import OmTime
         try await Task.sleep(for: .milliseconds(300))
         #expect(await manager.storesSeries(domain: .dwd_icon_d2))
     }
+
+    @Test func staticFileIsReusedUntilExpiry() async throws {
+        let tree = try LocalTree()
+        defer { tree.remove() }
+        try tree.createStaticFile(domain: .dwd_icon_d2, variable: "HSURF", values: [100, 200, 300])
+        await tree.refresh()
+        let manager = OmFileSystemManager(localFileSystem: tree.root, remoteFileSystem: nil, localSeriesCacheNanoseconds: 200_000_000)
+
+        let elevation = try #require(await manager.getStaticFile(domain: .dwd_icon_d2, type: .elevation))
+        #expect(try await elevation.read(range: [0..<1, 0..<3]) == [100, 200, 300])
+        #expect(await manager.getStaticFile(domain: .dwd_icon_d2, type: .soilType) == nil)
+        #expect(await manager.getStaticFile(domain: .dwd_icon_eu, type: .elevation) == nil)
+
+        // A missing file is reused as missing until it expires
+        try tree.createStaticFile(domain: .dwd_icon_d2, variable: "soil_type", values: [1, 2, 3])
+        await tree.refresh()
+        #expect(await manager.getStaticFile(domain: .dwd_icon_d2, type: .soilType) == nil)
+        try await Task.sleep(for: .milliseconds(300))
+        let soilType = try #require(await manager.getStaticFile(domain: .dwd_icon_d2, type: .soilType))
+        #expect(try await soilType.read(range: [0..<1, 0..<3]) == [1, 2, 3])
+
+        // The background task drops expired files
+        manager.removeExpiredLocalSeries(now: .max)
+        #expect(try await manager.getStaticFile(domain: .dwd_icon_d2, type: .elevation)?.read(range: [0..<1, 0..<3]) == [100, 200, 300])
+    }
 }
