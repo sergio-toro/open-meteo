@@ -115,9 +115,10 @@ let package = Package(
                 .product(name: "Crypto", package: "swift-crypto"),
                 "OmFileIOC",
                 "OmTime"
-            ]
+            ],
+            swiftSettings: swiftFlags
         ),
-        .target(name: "OmTime"),
+        .target(name: "OmTime", swiftSettings: swiftFlags),
         .target(name: "OmFileIOC"),
         .target(
             name: "Lbzip2"
