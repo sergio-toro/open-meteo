@@ -1,3 +1,4 @@
+import Foundation
 import Synchronization
 
 /// Decoded time series of neighbouring grid cells, shared by all locations of one API request.
@@ -38,7 +39,9 @@ final class DecodedChunkCache: Sendable {
     /// Upper bound for the decoded data kept in memory
     let maxBytes: Int
 
-    init(maxBytes: Int = 64 * 1024 * 1024) {
+    static let defaultMaxBytes = (ProcessInfo.processInfo.environment["DECODED_CHUNK_CACHE_MB"].flatMap(Int.init) ?? 64) * 1024 * 1024
+
+    init(maxBytes: Int = DecodedChunkCache.defaultMaxBytes) {
         self.maxBytes = maxBytes
     }
 
