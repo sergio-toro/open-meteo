@@ -248,7 +248,22 @@ struct OmFileSplitter {
             return out
         }
 
-        guard let directory = try await OmFileSystemManager.instance.getSeriesDirectory(domain: domain, variable: variable.omFileName.file, ensembleMember: time.ensembleMember, previousDay: time.previousDay) else {
+        let file: String
+        let resolved: OmFileSystemManager.SeriesDirectory?
+        if let decodedChunks {
+            let key = DecodedChunkCache.SeriesKey(domain: domain.discriminator, member: time.ensembleMember, previousDay: time.previousDay, variable: variable)
+            if let series = decodedChunks.series(key) {
+                (file, resolved) = (series.file, series.directory)
+            } else {
+                file = variable.omFileName.file
+                resolved = try await OmFileSystemManager.instance.getSeriesDirectory(domain: domain, variable: file, ensembleMember: time.ensembleMember, previousDay: time.previousDay)
+                decodedChunks.insert(key, .init(file: file, directory: resolved))
+            }
+        } else {
+            file = variable.omFileName.file
+            resolved = try await OmFileSystemManager.instance.getSeriesDirectory(domain: domain, variable: file, ensembleMember: time.ensembleMember, previousDay: time.previousDay)
+        }
+        guard let directory = resolved else {
             return nil
         }
         /// Without master, yearly or rolling files, only time chunks can contain data
@@ -314,7 +329,7 @@ struct OmFileSplitter {
                 continue
             }
             if let decodedChunks, location.count == 1, nMembers <= 1 {
-                try await readChunkSegment(directory: directory, decodedChunks: decodedChunks, variable: variable.omFileName.file, time: time, timeChunk: timeChunk, location: location.lowerBound, level: level, timeOffsets: (offsets.file, offsets.array.add(delta)), into: &out, nTime: nTime)
+                try await readChunkSegment(directory: directory, decodedChunks: decodedChunks, variable: file, time: time, timeChunk: timeChunk, location: location.lowerBound, level: level, timeOffsets: (offsets.file, offsets.array.add(delta)), into: &out, nTime: nTime)
                 continue
             }
             try await directory.withChunk(index: timeChunk, payloadType: OmFileType.self) { omFile in

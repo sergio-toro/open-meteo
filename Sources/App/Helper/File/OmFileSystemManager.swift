@@ -335,7 +335,7 @@ extension OmFileSystemLocal.File {
 
 extension DomainRegistry {
     /// Payload-free enums are stored as their discriminator. Used for hashing only
-    fileprivate var discriminator: Int {
+    var discriminator: Int {
         withUnsafeBytes(of: self) { $0.reduce(0) { $0 << 8 | Int($1) } }
     }
 }

@@ -68,6 +68,51 @@ final class DecodedChunkCache: Sendable {
         }
     }
 
+    /// File name and directory of a variable, resolved once per request
+    struct Series: @unchecked Sendable {
+        let file: String
+        let directory: OmFileSystemManager.SeriesDirectory?
+    }
+
+    struct SeriesKey<Variable: Hashable & Sendable>: Hashable, Sendable {
+        let domain: Int
+        let member: Int
+        let previousDay: Int
+        let variable: Variable
+
+        func hash(into hasher: inout Hasher) {
+            hasher.combine(variable)
+            hasher.combine(domain &+ member &* 4096 &+ previousDay &<< 32)
+        }
+    }
+
+    private final class SeriesTable<Variable: Hashable & Sendable>: @unchecked Sendable {
+        var entries = [SeriesKey<Variable>: Series]()
+    }
+
+    private let tables = Mutex<[ObjectIdentifier: any AnyObject & Sendable]>([:])
+
+    func series<Variable: Hashable & Sendable>(_ key: SeriesKey<Variable>) -> Series? {
+        tables.withLock { tables in
+            guard let table = tables[ObjectIdentifier(Variable.self)] else { return nil }
+            return unsafeDowncast(table, to: SeriesTable<Variable>.self).entries[key]
+        }
+    }
+
+    func insert<Variable: Hashable & Sendable>(_ key: SeriesKey<Variable>, _ series: Series) {
+        tables.withLock { tables in
+            let id = ObjectIdentifier(Variable.self)
+            let table: SeriesTable<Variable>
+            if let existing = tables[id] {
+                table = unsafeDowncast(existing, to: SeriesTable<Variable>.self)
+            } else {
+                table = SeriesTable<Variable>()
+                tables[id] = table
+            }
+            table.entries[key] = series
+        }
+    }
+
     /// Number of bytes currently held
     var bytes: Int {
         state.withLock { $0.bytes }
