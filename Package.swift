@@ -34,7 +34,7 @@ let package = Package(
         .package(url: "https://github.com/apple/swift-atomics.git", from: "1.3.1"),
         .package(url: "https://github.com/apple/swift-numerics", from: "1.0.0"),
         .package(url: "https://github.com/open-meteo/sdk.git", from: "1.31.1"),
-        .package(url: "https://github.com/sergio-toro/om-file-format.git", revision: "7ca1e01e8acc940513d6684e312957bf3ca1657d"), // Experiment: Rust core (om-file-format#74) plus a decoded chunk cache in OmFileReaderArray
+        .package(url: "https://github.com/sergio-toro/om-file-format.git", revision: "51f2105ae026cc272983a4631272a05f23a43489"), // Experiment: Rust core (om-file-format#74) plus a decoded chunk cache in OmFileReaderArray
         // .package(path: "../openmeteo-sdk-fork"),  // local forked version
         //.package(url: "https://github.com/open-meteo/sdk.git", branch: "add_ecmwf_long_window"),
         .package(url: "https://github.com/patrick-zippenfenig/curl-swift.git", from: "1.0.1"),

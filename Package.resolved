@@ -69,7 +69,7 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/sergio-toro/om-file-format.git",
       "state" : {
-        "revision" : "7ca1e01e8acc940513d6684e312957bf3ca1657d"
+        "revision" : "51f2105ae026cc272983a4631272a05f23a43489"
       }
     },
     {
