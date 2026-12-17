@@ -136,13 +136,13 @@ import OmTime
     @Test func supplementalReaderMixerMatchesNameBasedMixer() async throws {
         let time = TimerangeDt(start: Timestamp(2026, 6, 1, 0), nTime: 6, dtSeconds: 3600).toSettings()
         let p2m = try #require(Gfs013Variable(rawValue: "temperature_2m"))
-        let s2m = try #require(Gfs025Variable(rawValue: "temperature_2m"))
+        let sCape = try #require(Gfs025Variable(rawValue: "cape"))
         let s850 = try #require(Gfs025Variable(rawValue: "temperature_850hPa"))
         let primary = SyntheticGfs013Reader(values: [
-            p2m: [10, 11, .nan, .nan, .nan, .nan]
+            p2m: [10, 11, 12, 13, 14, 15]
         ])
         let supplemental = SyntheticGfs025Reader(values: [
-            s2m: [9, 10, 12, 13, 14, 15],
+            sCape: [100, 200, 300, 400, 500, 600],
             s850: [1, 2, 3, 4, 5, 6]
         ])
 
@@ -155,15 +155,31 @@ import OmTime
             reader: [supplemental, primary]
         )
 
-        let gapFilledVar = try #require(VariableSchemaUnion<Gfs013Variable, Gfs025Variable>(rawValue: "temperature_2m"))
-        let supplementalOnlyVar = try #require(VariableSchemaUnion<Gfs013Variable, Gfs025Variable>(rawValue: "temperature_850hPa"))
-
-        for v in [gapFilledVar, supplementalOnlyVar] {
+        for name in ["temperature_2m", "cape", "temperature_850hPa"] {
+            let v = try #require(VariableSchemaUnion<Gfs013Variable, Gfs025Variable>(rawValue: name))
             let typed = try await typedMixer.get(variable: v, time: time)
             let legacy = try await legacyMixer.get(variable: v, time: time)
             #expect(typed.unit == legacy.unit)
             #expect(bitsEqual(typed.data, legacy.data))
         }
+
+        // Also verify gap-filling when primary and supplemental share an overlapping variable name
+        let sharedVar = PlanTestVariable(file: "temperature_2m")
+        let overlapPrimary = SyntheticPlanVarReader(values: [sharedVar: [10, 11, .nan, .nan, .nan, .nan]])
+        let overlapSupplemental = SyntheticPlanVarReader(values: [sharedVar: [9, 10, 12, 13, 14, 15]])
+        let overlapTyped = SupplementalReaderMixer(
+            primary: overlapPrimary,
+            supplemental: overlapSupplemental,
+            variableMap: SupplementalVariableMap()
+        )
+        let overlapLegacy = GenericReaderMixerByVariableName<VariableSchemaUnion<PlanTestVariable, PlanTestVariable>>(
+            reader: [overlapSupplemental, overlapPrimary]
+        )
+        let overlapUnion = try #require(VariableSchemaUnion<PlanTestVariable, PlanTestVariable>(rawValue: "temperature_2m"))
+        let oTyped = try await overlapTyped.get(variable: overlapUnion, time: time)
+        let oLegacy = try await overlapLegacy.get(variable: overlapUnion, time: time)
+        #expect(oTyped.unit == oLegacy.unit)
+        #expect(bitsEqual(oTyped.data, oLegacy.data))
     }
 
     @Test func bestMatchAndSeamlessPlansBindAcrossGlobalRegions() async throws {
@@ -406,6 +422,25 @@ private struct SyntheticGfs025Reader: GenericReaderProtocol {
     func prefetchData(variable: Gfs025Variable, time: TimerangeDtAndSettings) async throws {}
 
     func get(variable: Gfs025Variable, time: TimerangeDtAndSettings) async throws -> DataAndUnit {
+        let data = values[variable] ?? [Float](repeating: .nan, count: time.time.count)
+        return DataAndUnit(data, variable.unit)
+    }
+}
+
+private struct SyntheticPlanVarReader: GenericReaderProtocol {
+    typealias MixingVar = PlanTestVariable
+    let values: [PlanTestVariable: [Float]]
+
+    var modelLat: Float { 48.8 }
+    var modelLon: Float { 2.3 }
+    var modelElevation: ElevationOrSea { .elevation(50) }
+    var targetElevation: Float { 50 }
+    var modelDtSeconds: Int { 3600 }
+
+    func getStatic(type: ReaderStaticVariable) async throws -> Float? { nil }
+    func prefetchData(variable: PlanTestVariable, time: TimerangeDtAndSettings) async throws {}
+
+    func get(variable: PlanTestVariable, time: TimerangeDtAndSettings) async throws -> DataAndUnit {
         let data = values[variable] ?? [Float](repeating: .nan, count: time.time.count)
         return DataAndUnit(data, variable.unit)
     }
