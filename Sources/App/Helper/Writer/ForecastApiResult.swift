@@ -400,7 +400,7 @@ struct BufferAndAsyncWriter{
 
     /// Check if enough data has been written to the buffer and flush if required
     @inlinable mutating func flushIfRequired() async throws {
-        if buffer.writerIndex > 3 * 1024 {
+        if buffer.writerIndex > 8 * 1024 {
             try await flush()
         }
     }
