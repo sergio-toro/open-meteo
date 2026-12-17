@@ -121,6 +121,31 @@ extension HeightVariableRespresentable {
     }
 }
 
+/// `Hashable` types that are also `RawRepresentable` otherwise use the standard library defaults, which compare and hash
+/// `rawValue` and therefore build a new string on every dictionary lookup. `rawValue` is a function of `variable` and `level`
+/// only, so comparing those gives the same result.
+extension PressureVariableRespresentable where Self: Hashable, Variable: Hashable {
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        return lhs.level == rhs.level && lhs.variable == rhs.variable
+    }
+
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(variable)
+        hasher.combine(level)
+    }
+}
+
+extension HeightVariableRespresentable where Self: Hashable, Variable: Hashable {
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        return lhs.level == rhs.level && lhs.variable == rhs.variable
+    }
+
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(variable)
+        hasher.combine(level)
+    }
+}
+
 protocol RawRepresentableString {
     init?(rawValue: String)
     var rawValue: String { get }
