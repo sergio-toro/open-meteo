@@ -983,6 +983,10 @@ struct VariableHourlyDeriver<Reader: GenericReaderProtocol>: GenericDeriverProto
         let correctsElevation = abs(reader.modelElevation.numeric - reader.targetElevation) > 100
         return plan.mapping(for: variable, correctsElevation: correctsElevation)
     }
+
+    func getDeriverMap(variable: ForecastSurfaceVariable) -> DerivedMapping<Reader.MixingVar>? {
+        getDeriverMap(variable: .surface(.init(variable, 0)))
+    }
 }
 
 /// Location-independent derivation graph compiler. Has no `reader` property, so the Swift compiler
