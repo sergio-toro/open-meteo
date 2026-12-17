@@ -1284,14 +1284,14 @@ enum MultiDomains: String, StringEnumHashable, RawRepresentableString, CaseItera
         /// Primary sources with the requested run, lowest priority first
         private let primary: [PreparedSource]
         /// Primary sources without the requested run, in mapping order
-        private let unavailablePrimary: [(source: Source, error: ForecastApiError)]
+        private let unavailablePrimary: [(source: DomainReaderMapping.Source, error: ForecastApiError)]
         /// Error of a location if no primary source has the run, as reported by the per-location path
         private let noPrimaryRun: ForecastApiError?
         /// Prepared when the first location is covered by a primary source
         private var secondary: [PreparedSource]?
 
         init(mapping: DomainReaderMapping, options: GenericReaderOptions) async throws {
-            var unavailable = [(source: Source, error: ForecastApiError)]()
+            var unavailable: [(source: DomainReaderMapping.Source, error: ForecastApiError)] = []
             // Prepare in reverse order, as readers were constructed per location, so the same error is reported first
             let primary: [PreparedSource] = try await mapping.primary.reversed().asyncCompactMap { source in
                 do {
