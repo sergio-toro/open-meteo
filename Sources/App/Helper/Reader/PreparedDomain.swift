@@ -254,7 +254,7 @@ final class PreparedDomain<Domain: GenericDomain, Variable: GenericVariable> {
     }
 
     private func recordBoundPosition(_ position: Int, locationIndex: Int) {
-        guard splitter.nMembers <= 1, splitter.nx > 0 else { return }
+        guard splitter.nMembers <= 1, splitter.nx > 0, context.maxSlabBytes > 0 else { return }
         let x = position % splitter.nx
         let segmentStart = position - x % splitter.chunknLocations
         if let first = firstBoundLocation[segmentStart] {
@@ -721,7 +721,7 @@ final class PreparedDomain<Domain: GenericDomain, Variable: GenericVariable> {
             guard let offsets = subring.intersect(fileTime: fileTime) else { continue }
             let adjustedOffsets = (file: offsets.file, array: offsets.array.add(delta))
 
-            if splitter.nMembers <= 1 {
+            if splitter.nMembers <= 1, context.maxSlabBytes > 0 {
                 let x = position % splitter.nx
                 let segmentStart = position - x % splitter.chunknLocations
                 if let endLocation = lastSharedLocation[segmentStart] {
