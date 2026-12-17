@@ -385,16 +385,8 @@ struct WeatherApiController {
                     let run = (domain.useLatestRun && run == nil) ? try await mapping.gridForBoundingBoxRequests?.getLatestFullRun()?.toIsoDateTime() : run
                     var options = options
                     options.run = run
-                    /// Prepared at the first cell and bound at every cell and date
-                    var preparedMapping: MultiDomains.PreparedReaderMapping?
-                    func getReaders(gridpoint: Int) async throws -> MultiDomains.ForecastReaderResult {
-                        if let preparedMapping {
-                            return try await preparedMapping.getReaders(gridpoint: gridpoint)
-                        }
-                        let prepared = try await MultiDomains.PreparedReaderMapping(mapping: mapping, options: options)
-                        preparedMapping = prepared
-                        return try await prepared.getReaders(gridpoint: gridpoint)
-                    }
+                    /// Prepared once and bound at every cell and date. A missing run is reported per cell.
+                    let preparedMapping = try await MultiDomains.PreparedReaderMapping(mapping: mapping, options: options)
 
                     if dates.count == 0 {
                         if params.run != nil {
@@ -405,7 +397,7 @@ struct WeatherApiController {
                         var locationId = -1
                         return try await gridpoionts.asyncMap( { gridpoint in
                             locationId += 1
-                            let r = try await getReaders(gridpoint: gridpoint)
+                            let r = try await preparedMapping.getReaders(gridpoint: gridpoint)
                             let readers = MultiDomainsReader(domain: domain, readerHourly: r.hourly, readerDaily: r.daily, readerWeekly: r.weekly, readerMonthly: r.monthly, params: params, has15minutely: has15minutely, time: time, timezone: timezone, currentTime: currentTime, temporalResolution: temporalResolution)
                             return .init(timezone: timezone, time: timeLocal, locationId: locationId, results: [readers])
                         })
@@ -420,7 +412,7 @@ struct WeatherApiController {
                         var locationId = -1
                         return try await gridpoionts.asyncMap( { gridpoint in
                             locationId += 1
-                            let r = try await getReaders(gridpoint: gridpoint)
+                            let r = try await preparedMapping.getReaders(gridpoint: gridpoint)
                             let readers = MultiDomainsReader(domain: domain, readerHourly: r.hourly, readerDaily: r.daily, readerWeekly: r.weekly, readerMonthly: r.monthly, params: params, has15minutely: has15minutely, time: time, timezone: timezone, currentTime: currentTime, temporalResolution: temporalResolution)
                             return .init(timezone: timezone, time: timeLocal, locationId: locationId, results: [readers])
                         })
