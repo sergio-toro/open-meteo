@@ -128,10 +128,7 @@ extension OmFileSystemManager {
             name += "_member"
             name += ensembleMember.zeroPadded(len: 2)
         }
-        let localDirectory = await localFileSystem
-            .getDirectory(name: "data")?
-            .getDirectory(name: domain.rawValue)?
-            .getDirectory(name: name)
+        let localDirectory = await localFileSystem.getDirectory(path: "data", domain.rawValue, name)
         let local: (index: OmFileSeriesIndex<OmFileSystemLocal.File>, directory: OmFileSystemLocal.Directory)?
         if let localDirectory {
             local = (index: await localDirectory.getSeriesIndex(), directory: localDirectory)

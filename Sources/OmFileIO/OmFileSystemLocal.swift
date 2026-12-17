@@ -236,6 +236,32 @@ public enum OmFileSystemLocal {
             return directory
         }
         
+        /// Resolve nested sub directories, e.g. `getDirectory(path: "data", "icon", "temperature_2m")`.
+        /// Each directory on the path is entered once: it is revalidated if required and the next name is looked up in the same call.
+        /// Same result as chained `getDirectory(name:)` calls, with one actor call per level instead of two.
+        public nonisolated func getDirectory(path names: String...) async -> Directory? {
+            guard let first = names.first, var directory = await getDirectoryWithoutUpdate(name: first) else {
+                return nil
+            }
+            for name in names.dropFirst() {
+                guard let next = await directory.updateIfRequiredAndGetDirectory(name: name) else {
+                    return nil
+                }
+                directory = next
+            }
+            await directory.updateIfRequired()
+            return directory
+        }
+
+        private func getDirectoryWithoutUpdate(name: String) -> Directory? {
+            return directories[name]
+        }
+
+        private func updateIfRequiredAndGetDirectory(name: String) -> Directory? {
+            updateIfRequired()
+            return directories[name]
+        }
+
         /// Get a file from this directory. Does not updates its contents on access because the directory access was already doing it
         public func getFile(name: String) -> File? {
             return files[name]
