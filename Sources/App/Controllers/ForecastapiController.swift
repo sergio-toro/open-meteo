@@ -171,6 +171,29 @@ struct WeatherApiController {
         }
     }
     
+    private static func resolveLocationTime(
+        _ prepared: CoordinatesAndTimeZonesAndDates,
+        params: ApiQueryParameter,
+        currentTime: Timestamp,
+        forecastDayDefault: Int,
+        forecastDaysMax: Int,
+        allowedRange: Range<Timestamp>,
+        pastDaysMax: Int
+    ) throws -> ForecastApiTimeRange {
+        if params.run != nil {
+            try params.validateSingleRunAggregationsAlignWithLocalPeriodStart(timezone: prepared.timezone)
+        }
+        return try params.getTimerange2(
+            timezone: prepared.timezone,
+            current: currentTime,
+            forecastDaysDefault: forecastDayDefault,
+            forecastDaysMax: forecastDaysMax,
+            startEndDate: prepared.startEndDate,
+            allowedRange: allowedRange,
+            pastDaysMax: pastDaysMax
+        )
+    }
+
     func query(_ req: Request) async throws -> Response {
         OmMetrics.requestsForecastApiTotal.add(1, ordering: .relaxed)
         guard OmMetrics.requestsRunning.load(ordering: .relaxed) <= RateLimiter.concurrencyLimitTotal else {
@@ -325,24 +348,54 @@ struct WeatherApiController {
                 }
                 OmMetrics.recordModelRequest(models: domains, locationCount: coordinates.count)
                 let isSingleLocation = coordinates.count == 1
-                locations = try await coordinates.asyncMap { prepared in
+                // Validate the first coordinate's time window before preparing model plans so
+                // parameter validation errors keep identical precedence over model/run errors.
+                let firstLocationTime = try coordinates.first.map {
+                    try Self.resolveLocationTime(
+                        $0,
+                        params: params,
+                        currentTime: currentTime,
+                        forecastDayDefault: forecastDayDefault,
+                        forecastDaysMax: forecastDaysMax,
+                        allowedRange: allowedRange,
+                        pastDaysMax: pastDaysMax
+                    )
+                }
+                let planContext = RequestPlanContext()
+                let modelPlans = try await domains.asyncMap { domain in
+                    try await domain.preparePlan(
+                        options: options,
+                        biasCorrection: biasCorrection,
+                        include15Min: include15Min,
+                        context: planContext
+                    )
+                }
+                locations = try await coordinates.enumerated().asyncMap { locationIndex, prepared in
                     let coordinates = prepared.coordinate
                     let timezone = prepared.timezone
-                    if params.run != nil {
-                        try params.validateSingleRunAggregationsAlignWithLocalPeriodStart(timezone: timezone)
-                    }
-                    let time = try params.getTimerange2(timezone: timezone, current: currentTime, forecastDaysDefault: forecastDayDefault, forecastDaysMax: forecastDaysMax, startEndDate: prepared.startEndDate, allowedRange: allowedRange, pastDaysMax: pastDaysMax)
-                    let readers: [MultiDomainsReader] = try await domains.asyncCompactMap { domain in
-                        let run = (domain.useLatestRun && run == nil) ? try await domain.getDomainAndVariable()?.gridForBoundingBoxRequests?.getLatestFullRun()?.toIsoDateTime() : run
-                        var options = options
-                        options.run = run
-                        guard let r = try await domain.getReaders(lat: coordinates.latitude, lon: coordinates.longitude, elevation: coordinates.elevation, mode: cellSelection, options: options, biasCorrection: biasCorrection, include15Min: include15Min) else {
+                    let time = try locationIndex == 0 ? firstLocationTime! : Self.resolveLocationTime(
+                        prepared,
+                        params: params,
+                        currentTime: currentTime,
+                        forecastDayDefault: forecastDayDefault,
+                        forecastDaysMax: forecastDaysMax,
+                        allowedRange: allowedRange,
+                        pastDaysMax: pastDaysMax
+                    )
+                    let readers: [MultiDomainsReader] = try await modelPlans.asyncCompactMap { plan in
+                        guard let r = try await plan.bind(
+                            lat: coordinates.latitude,
+                            lon: coordinates.longitude,
+                            elevation: coordinates.elevation,
+                            mode: cellSelection,
+                            locationIndex: locationIndex
+                        ) else {
                             return nil
                         }
                         if isSingleLocation && domains.count == 1 && r.hourly == nil && r.daily == nil && r.weekly == nil && r.monthly == nil {
                             throw ForecastApiError.noDataAvailableForThisLocation
                         }
-                        return MultiDomainsReader(domain: domain, readerHourly: r.hourly, readerDaily: r.daily, readerWeekly: r.weekly, readerMonthly: r.monthly, params: params, has15minutely: has15minutely, time: time, timezone: timezone, currentTime: currentTime, temporalResolution: temporalResolution)
+                        return MultiDomainsReader(domain: plan.model, readerHourly: r.hourly, readerDaily: r.daily, readerWeekly: r.weekly, readerMonthly: r.monthly, params: params, has15minutely: has15minutely, time: time, timezone: timezone, currentTime: currentTime, temporalResolution: temporalResolution)
                     }
                     guard !readers.isEmpty else {
                         throw ForecastApiError.noDataAvailableForThisLocation
@@ -352,9 +405,11 @@ struct WeatherApiController {
                 }
             case .boundingBox(let bbox, dates: let dates, timezone: let timezone):
                 var countedModels = Set<MultiDomains>()
+                let planContext = RequestPlanContext()
+                var streamLocationIndex = 0
                 locations = try await domains.asyncFlatMap({ domain in
-                    let mapping = try await domain.getDomainAndVariable()
-                    guard let grid = mapping?.gridForBoundingBoxRequests?.grid else {
+                    guard let mapping = try await domain.getDomainAndVariable(),
+                          let grid = mapping.gridForBoundingBoxRequests?.grid else {
                         throw ForecastApiError.generic(message: "Bounding box calls not supported for domain \(domain)")
                     }
                     guard let numberOfGridCells = grid.estimatedNumberOfGridCells(boundingBox: bbox) else {
@@ -372,7 +427,7 @@ struct WeatherApiController {
                         OmMetrics.recordModelRequest(models: [domain], locationCount: locationCount)
                     }
                     /// Some domains like `ecmwf_ifs_europe_ensemble` only write data to `data_run`. Resolve the latest run
-                    let run = (domain.useLatestRun && run == nil) ? try await mapping?.gridForBoundingBoxRequests?.getLatestFullRun()?.toIsoDateTime() : run
+                    let run = (domain.useLatestRun && run == nil) ? try await mapping.gridForBoundingBoxRequests?.getLatestFullRun()?.toIsoDateTime() : run
                     var options = options
                     options.run = run
 
@@ -382,25 +437,38 @@ struct WeatherApiController {
                         }
                         let time = try params.getTimerange2(timezone: timezone, current: currentTime, forecastDaysDefault: forecastDayDefault, forecastDaysMax: forecastDaysMax, startEndDate: nil, allowedRange: allowedRange, pastDaysMax: pastDaysMax)
                         let timeLocal = TimerangeLocal(range: time.dailyRead.range, utcOffsetSeconds: timezone.utcOffsetSeconds)
+                        let stack = try await mapping.prepare(options: options, context: planContext)
                         var locationId = -1
                         return try await gridpoionts.asyncMap( { gridpoint in
                             locationId += 1
-                            let r = try await domain.getReaders(gridpoint: gridpoint, mapping: mapping, options: options)
+                            let locIdx = streamLocationIndex
+                            streamLocationIndex += 1
+                            let r = try await stack.bindGridpoint(gridpoint, locationIndex: locIdx)
                             let readers = MultiDomainsReader(domain: domain, readerHourly: r.hourly, readerDaily: r.daily, readerWeekly: r.weekly, readerMonthly: r.monthly, params: params, has15minutely: has15minutely, time: time, timezone: timezone, currentTime: currentTime, temporalResolution: temporalResolution)
                             return .init(timezone: timezone, time: timeLocal, locationId: locationId, results: [readers])
                         })
                     }
-                    
+
+                    var preparedStack: PreparedSourceStack?
                     return try await dates.asyncFlatMap({ date -> [ForecastapiResult<MultiDomainsReader>.PerLocation] in
                         if params.run != nil {
                             try params.validateSingleRunAggregationsAlignWithLocalPeriodStart(timezone: timezone)
                         }
                         let time = try params.getTimerange2(timezone: timezone, current: currentTime, forecastDaysDefault: forecastDayDefault, forecastDaysMax: forecastDaysMax, startEndDate: date, allowedRange: allowedRange, pastDaysMax: pastDaysMax)
                         let timeLocal = TimerangeLocal(range: time.dailyRead.range, utcOffsetSeconds: timezone.utcOffsetSeconds)
+                        let stack: PreparedSourceStack
+                        if let existing = preparedStack {
+                            stack = existing
+                        } else {
+                            stack = try await mapping.prepare(options: options, context: planContext)
+                            preparedStack = stack
+                        }
                         var locationId = -1
                         return try await gridpoionts.asyncMap( { gridpoint in
                             locationId += 1
-                            let r = try await domain.getReaders(gridpoint: gridpoint, mapping: mapping, options: options)
+                            let locIdx = streamLocationIndex
+                            streamLocationIndex += 1
+                            let r = try await stack.bindGridpoint(gridpoint, locationIndex: locIdx)
                             let readers = MultiDomainsReader(domain: domain, readerHourly: r.hourly, readerDaily: r.daily, readerWeekly: r.weekly, readerMonthly: r.monthly, params: params, has15minutely: has15minutely, time: time, timezone: timezone, currentTime: currentTime, temporalResolution: temporalResolution)
                             return .init(timezone: timezone, time: timeLocal, locationId: locationId, results: [readers])
                         })
@@ -1028,6 +1096,7 @@ enum MultiDomains: String, StringEnumHashable, RawRepresentableString, CaseItera
 
     protocol RawReaderGroupProtocol {
         func makeReader(selection: RawReaderSelection, elevation: Float, options: GenericReaderOptions) async throws -> RawReaderResult?
+        func prepareHourlySource(options: GenericReaderOptions, context: RequestPlanContext) async throws -> any PreparedHourlySourceProtocol
     }
 
     enum RawReaderSelection {
@@ -1231,11 +1300,8 @@ enum MultiDomains: String, StringEnumHashable, RawRepresentableString, CaseItera
         }
 
         func getReaders(lat: Float, lon: Float, elevation: Float, mode: GridSelectionMode, options: GenericReaderOptions) async throws -> ForecastReaderResult? {
-            let forecast = try await Self.makeDomainReaders(sources: primary, lat: lat, lon: lon, elevation: elevation, mode: mode, options: options)
-            if !forecast.hasAvailableRun, let error = forecast.unavailableRun { throw error }
-            if requirePrimaryCoverage && forecast.readers.isEmpty { return nil }
-            let supplemental = try await Self.makeDomainReaders(sources: secondary, lat: lat, lon: lon, elevation: forecast.elevation, mode: mode, options: options)
-            return MultiDomains.hourlyToMultiSameType(supplemental.readers + forecast.readers, prefetchAllReaders: prefetchAllReaders, smoothTransitions: smoothTransitions)
+            let stack = try await prepare(options: options)
+            return try await stack.bind(lat: lat, lon: lon, elevation: elevation, mode: mode, locationIndex: 0)
         }
     }
 
@@ -1987,361 +2053,13 @@ enum MultiDomains: String, StringEnumHashable, RawRepresentableString, CaseItera
         return hourlyToMultiSameType(readers.compactMap { $0 }, prefetchAllReaders: prefetchAllReaders)
     }
 
-    // best_match may change its model selection over time, so native ICON intentionally takes priority here.
-    // Keep these storage pairs separate from the probability and quarter-hourly companions in best_match.
-    private static func makeBestMatchIconReader(
-        domain: IconDomains, native: IconNativeDomains,
-        lat: Float, lon: Float, elevation: Float,
-        mode: GridSelectionMode, options: GenericReaderOptions
-    ) async throws -> (any GenericReaderOptionalProtocol<ForecastVariable>)? {
-        let primary: [DomainReaderMapping.Source]
-        if let nativeGrid = try? await native.load() {
-            primary = [.domain(domain, IconVariable.self), .domain(nativeGrid, IconVariable.self)]
-        } else {
-            primary = [.domain(domain, IconVariable.self)]
-        }
-        let forecast = try await DomainReaderMapping.makeDomainReaders(sources: primary, lat: lat, lon: lon, elevation: elevation, mode: mode, options: options)
-        guard !forecast.readers.isEmpty else {
-            if let error = forecast.unavailableRun { throw error }
-            return nil
-        }
-        var secondary: [DomainReaderMapping.Source] = []
-        if let modelLevel = native.modelLevelDomain {
-            if let modelLevelGrid = try? await modelLevel.load() {
-                secondary.append(.domain(modelLevelGrid, IconModelLevelVariable.self))
-            }
-        }
-        let supplemental = try await DomainReaderMapping.makeDomainReaders(sources: secondary, lat: lat, lon: lon, elevation: forecast.elevation, mode: mode, options: options)
-        let readers = forecast.readers + supplemental.readers
-        return GenericReaderMultiSameType<ForecastVariable>(reader: readers, prefetchAllReaders: true, smoothTransitions: false)
-    }
-
     func getReaders(lat: Float, lon: Float, elevation: Float, mode: GridSelectionMode, options: GenericReaderOptions, biasCorrection: Bool, include15Min: Bool) async throws -> ForecastReaderResult? {
-        if let d = try await getDomainAndVariable(include15Min: include15Min) {
-            return try await d.getReaders(lat: lat, lon: lon, elevation: elevation, mode: mode, options: options)
-        }
-        
-        switch self {
-        case .marine_best_match:
-            let lastRunAvailabilityTime = try await MfWaveDomain.mfwave
-                .getMetaJson()?
-                .lastRunAvailabilityTime
-            var sources: [DomainReaderMapping.Source] = [
-                .domain(MfWaveDomain.mfcurrents, MfCurrentVariable.self),
-                .domain(MfWaveDomain.mfsst, MfSSTVariable.self),
-                .domain(IconWaveDomain.ewam, IconWaveVariable.self),
-                .domain(MfWaveDomain.mfwave, MfWaveVariable.self),
-            ]
-            if let lastRunAvailabilityTime, lastRunAvailabilityTime <= Timestamp.now().subtract(hours: 26) {
-                sources.append(.domain(EcmwfDomain.wam025, EcmwfWaveVariable.self))
-            }
-            return try await DomainReaderMapping.multiple(sources).getReaders(
-                lat: lat,
-                lon: lon,
-                elevation: elevation,
-                mode: mode,
-                options: options
-            )
-        case .best_match:
-            let gfsProbabilites = try await ProbabilityReader.makeGfsReader(lat: lat, lon: lon, elevation: elevation, mode: mode, options: options)
-            let iconProbabilities = try await ProbabilityReader.makeIconReader(lat: lat, lon: lon, elevation: elevation, mode: mode, options: options)
-            let ifsProbabilities = try await ProbabilityReader.makeEcmwfReader(lat: lat, lon: lon, elevation: elevation, mode: mode, options: options)
-            let gfsForecast = try await DomainReaderMapping(
-                    primary: [
-                        .mixedBeforeDerivation(Self.gfsGlobalDerivationGroup)
-                    ],
-                    prefetchAllReaders: true, requirePrimaryCoverage: true
-                ).getReaders(lat: lat, lon: lon, elevation: elevation, mode: mode, options: options)
-
-            // do not fail a request because people did not synchronize icon-native grid.bin file in the best_match branch
-            let icon = try await Self.makeBestMatchIconReader(domain: .icon, native: .iconNative, lat: lat, lon: lon, elevation: elevation, mode: mode, options: options)
-
-            guard
-                let gfs = gfsForecast?.hourly,
-                let gfsUvIndex = try await GfsDomain.gfs013.makeDerivedHourly(variableType: GfsUvIndexVariable.self, lat: lat, lon: lon, elevation: elevation, mode: mode, options: options),
-                let ifs025 = try await EcmwfDomain.ifs025.makeDerivedHourly(variableType: EcmwfIfsVariable.self, lat: lat, lon: lon, elevation: elevation, mode: mode, options: options),
-                let ifsHres = try await EcmwfEcpdsDomain.ifs.makeDerivedHourly(variableType: EcmwfEcdpsIfsVariable.self, lat: lat, lon: lon, elevation: elevation, mode: mode, options: options)
-            else {
-                throw ModelError.domainInitFailed(domain: IconDomains.icon.rawValue)
-            }
-            // For Netherlands and Belgium use KNMI, IFS and ICON
-            if (49.35..<53.79).contains(lat), (2.19..<7.66).contains(lon), let knmiNetherlands = try await KnmiDomain.harmonie_arome_netherlands.makeDerivedHourly(variableType: KnmiVariable.self, lat: lat, lon: lon, elevation: elevation, mode: mode, options: options) {
-                let iconEu = try await Self.makeBestMatchIconReader(domain: .iconEu, native: .iconEuNative, lat: lat, lon: lon, elevation: elevation, mode: mode, options: options)
-                let iconD2 = try await Self.makeBestMatchIconReader(domain: .iconD2, native: .iconD2Native, lat: lat, lon: lon, elevation: elevation, mode: mode, options: options)
-                let ruc: ForecastReaderResult?
-                do {
-                    ruc = try await Self.dwd_icon_d2_ruc_native.getDomainAndVariable()?
-                        .getReaders(lat: lat, lon: lon, elevation: elevation, mode: mode, options: options)
-                } catch IconNativeDomainError.missingGridArtifact, ForecastApiError.modelRunUnavailable {
-                    ruc = nil
-                }
-                return MultiDomains.hourlyToMultiSameType([
-                    iconProbabilities.asOptionalReader,
-                    ifsProbabilities?.asOptionalReader,
-                    gfsUvIndex,
-                    icon,
-                    iconEu,
-                    iconD2,
-                    ruc?.hourly,
-                    ifs025,
-                    ifsHres,
-                    knmiNetherlands
-                ])
-            }
-            // Scandinavian region, combine MetNo Nordic with IFS HRES
-            if lat >= 54.9, let _ = try await MetNoDomain.nordic_pp.makeHourlyReader(variableType: MetNoVariable.self, lat: lat, lon: lon, elevation: elevation, mode: mode, options: options) {
-                guard let mapping = try await Self.metno_seamless.getDomainAndVariable() else {
-                    throw ModelError.domainInitFailed(domain: Self.metno_seamless.rawValue)
-                }
-                return try await mapping.getReaders(lat: lat, lon: lon, elevation: elevation, mode: mode, options: options)
-            }
-            // For UK, use MetOffice UK, but cut out the English channel triangle for Northern France
-            if RegionGeometry.isInUKVArea(lat: lat, lon: lon) {
-                let mapping = DomainReaderMapping.multipleWithPrecipitationProbability([
-                    .domain(GfsDomain.gfs013, GfsUvIndexVariable.self),
-                    .domain(EcmwfDomain.ifs025, EcmwfIfsVariable.self),
-                    .domain(EcmwfEcpdsDomain.ifs, EcmwfEcdpsIfsVariable.self),
-                    .domain(UkmoDomain.global_deterministic_10km, SurfaceAndPressureVariable<UkmoGlobalDeterministicSurfaceVariable, UkmoPressureVariable>.self),
-                    .domain(UkmoDomain.uk_deterministic_2km, UkmoVariable.self)
-                ], precipitationProb: EcmwfDomain.ifs025_ensemble)
-                return try await mapping.getReaders(lat: lat, lon: lon, elevation: elevation, mode: mode, options: options)
-            }
-            // If Icon-d2 is available, use icon domains
-            if let iconD2 = try await Self.makeBestMatchIconReader(domain: .iconD2, native: .iconD2Native, lat: lat, lon: lon, elevation: elevation, mode: mode, options: options),
-               let iconD2_15min = try await Self.makeBestMatchIconReader(domain: .iconD2_15min, native: .iconD2Native15min, lat: lat, lon: lon, elevation: elevation, mode: mode, options: options) {
-                let iconEu = try await Self.makeBestMatchIconReader(domain: .iconEu, native: .iconEuNative, lat: lat, lon: lon, elevation: elevation, mode: mode, options: options)
-                let ruc: ForecastReaderResult?
-                do {
-                    ruc = try await Self.dwd_icon_d2_ruc_native.getDomainAndVariable()?
-                        .getReaders(lat: lat, lon: lon, elevation: elevation, mode: mode, options: options)
-                } catch IconNativeDomainError.missingGridArtifact, ForecastApiError.modelRunUnavailable {
-                    ruc = nil
-                }
-                return MultiDomains.hourlyToMultiSameType([
-                    ifsProbabilities?.asOptionalReader,
-                    iconProbabilities.asOptionalReader,
-                    gfs,
-                    ifsHres,
-                    icon,
-                    iconEu,
-                    iconD2,
-                    include15Min ? iconD2_15min : nil,
-                    ruc?.hourly
-                ])
-            }
-            // For western europe, use arome models
-            if (42.10..<51.32).contains(lat), (-6.18..<8.35).contains(lon) {
-                var meteofranceElevation = elevation
-                let aromeFranceHd15Min = try await MeteoFranceDomain.arome_france_hd_15min.makeDerivedHourly(variableType: MeteoFranceVariable.self, lat: lat, lon: lon, elevation: meteofranceElevation, mode: mode, options: options)
-                if meteofranceElevation.isNaN, let aromeFranceHd15Min {
-                    meteofranceElevation = aromeFranceHd15Min.resolvedTargetElevation
-                }
-                let aromeFrance15Min = try await MeteoFranceDomain.arome_france_15min.makeDerivedHourly(variableType: MeteoFranceVariable.self, lat: lat, lon: lon, elevation: meteofranceElevation, mode: mode, options: options)
-                if meteofranceElevation.isNaN, let aromeFrance15Min {
-                    meteofranceElevation = aromeFrance15Min.resolvedTargetElevation
-                }
-                if let aromeFranceHd = try await MeteoFranceDomain.arome_france_hd.makeDerivedHourly(variableType: MeteoFranceVariable.self, lat: lat, lon: lon, elevation: meteofranceElevation, mode: mode, options: options) {
-                    if meteofranceElevation.isNaN {
-                        meteofranceElevation = aromeFranceHd.resolvedTargetElevation
-                    }
-                    let aromeFrance = try await MeteoFranceDomain.arome_france.makeDerivedHourly(variableType: MeteoFranceVariable.self, lat: lat, lon: lon, elevation: meteofranceElevation, mode: mode, options: options)
-                    let arpegeEurope = try await MeteoFranceDomain.arpege_europe.makeDerivedHourly(variableType: MeteoFranceVariable.self, lat: lat, lon: lon, elevation: meteofranceElevation, mode: mode, options: options)
-                    return MultiDomains.hourlyToMultiSameType([
-                        gfsProbabilites?.asOptionalReader,
-                        iconProbabilities.asOptionalReader,
-                        gfs,
-                        icon,
-                        ifsHres,
-                        arpegeEurope,
-                        aromeFrance,
-                        aromeFranceHd,
-                        aromeFrance15Min,
-                        aromeFranceHd15Min
-                    ])
-                }
-            }
-            // For Northern Europe and Iceland use DMI Harmonie
-            if (44..<66).contains(lat), let dmiEurope = try await DmiDomain.harmonie_arome_europe.makeDerivedHourly(variableType: DmiVariable.self, lat: lat, lon: lon, elevation: elevation, mode: mode, options: options) {
-                let iconEu = try await Self.makeBestMatchIconReader(domain: .iconEu, native: .iconEuNative, lat: lat, lon: lon, elevation: elevation, mode: mode, options: options)
-                return MultiDomains.hourlyToMultiSameType([
-                    iconProbabilities.asOptionalReader,
-                    gfsProbabilites?.asOptionalReader,
-                    ifsProbabilities?.asOptionalReader,
-                    gfs,
-                    icon,
-                    iconEu,
-                    ifs025,
-                    ifsHres,
-                    dmiEurope
-                ])
-            }
-            // For North America, use HRRR
-            if let hrrr = try await DomainReaderMapping(
-                primary: [
-                    .mixedBeforeDerivation(Self.hrrrDerivationGroup(include15Min: include15Min))
-                ],
-                gridForBoundingBoxRequests: GfsDomain.hrrr_conus,
-                prefetchAllReaders: true, requirePrimaryCoverage: true
-            ).getReaders(lat: lat, lon: lon, elevation: elevation, mode: mode, options: options)?.hourly {
-                let nbmProbabilities = try await ProbabilityReader.makeNbmReader(lat: lat, lon: lon, elevation: elevation, mode: mode, options: options)
-                return MultiDomains.hourlyToMultiSameType([
-                    iconProbabilities.asOptionalReader,
-                    gfsProbabilites?.asOptionalReader,
-                    nbmProbabilities?.asOptionalReader,
-                    icon,
-                    gfs,
-                    hrrr
-                ])
-            }
-            // For Japan use JMA MSM with ICON. Does not use global JMA model because of poor resolution
-            if (22.4 + 5..<47.65 - 5).contains(lat),
-               (120 + 5..<150 - 5).contains(lon),
-               let jmaMsm = try await JmaDomain.msm.makeDerivedHourly(variableType: JmaSurfaceVariable.self, lat: lat, lon: lon, elevation: elevation, mode: mode, options: options),
-               let jmaMsmUpper = try await JmaDomain.msm_upper_level.makeDerivedHourly(variableType: JmaPressureVariable.self, lat: lat, lon: lon, elevation: jmaMsm.resolvedTargetElevation, mode: mode, options: options) {
-                return MultiDomains.hourlyToMultiSameType([
-                    iconProbabilities.asOptionalReader,
-                    gfsProbabilites?.asOptionalReader,
-                    ifsProbabilities?.asOptionalReader,
-                    gfs,
-                    icon,
-                    ifsHres,
-                    jmaMsmUpper,
-                    jmaMsm
-                ])
-            }
-
-            // Remaining eastern europe
-            if let iconEu = try await Self.makeBestMatchIconReader(domain: .iconEu, native: .iconEuNative, lat: lat, lon: lon, elevation: elevation, mode: mode, options: options) {
-                return MultiDomains.hourlyToMultiSameType([
-                    gfsProbabilites?.asOptionalReader,
-                    ifsProbabilities?.asOptionalReader,
-                    iconProbabilities.asOptionalReader,
-                    gfs,
-                    ifsHres,
-                    icon,
-                    iconEu
-                ])
-            }
-
-            // Remaining parts of the world
-            return MultiDomains.hourlyToMultiSameType([
-                iconProbabilities.asOptionalReader,
-                gfsProbabilites?.asOptionalReader,
-                ifsProbabilities?.asOptionalReader,
-                gfs,
-                icon,
-                ifsHres
-            ])
-            
-        case .ecmwf_seasonal_seamless, .ecmwf_seasonal_ensemble_mean_seamless:
-            let isEnsembleMean = self == .ecmwf_seasonal_ensemble_mean_seamless
-            let ec46Domain: EcmwfSeasDomain = isEnsembleMean ? .ec46_ensemble_mean : .ec46
-            let seas5Domain: EcmwfSeasDomain = isEnsembleMean ? .seas5_ensemble_mean : .seas5
-            let seas5DailyDomain: EcmwfSeasDomain = isEnsembleMean ? .seas5_daily_ensemble_mean : .seas5_daily
-            
-            let seas5daily = try await seas5DailyDomain.makeDerivedDaily(variableType: EcmwfSeasVariableDailySingleLevel.self, lat: lat, lon: lon, elevation: elevation, mode: mode, options: options)!
-            
-            let seas6hourly = try await seas5Domain.makeDerivedHourly(variableType: VariableOrSpread<EcmwfSeasVariableSingleLevel>.self, lat: lat, lon: lon, elevation: elevation, mode: mode, options: options)!
-            
-            let seas6hourlyToDaily = seas6hourly.makeDailyAggregator()
-            let seas6monthly = try await EcmwfSeasDomain.seas5_monthly.makeMonthlyDeriverCached(variableType: EcmwfSeasVariableMonthly.self, lat: lat, lon: lon, elevation: elevation, mode: mode, options: options)!
-            
-            let ec46hourly = try await ec46Domain.makeDerivedHourly(variableType: EcmwfEC46Variable6Hourly.self, lat: lat, lon: lon, elevation: elevation, mode: mode, options: options)!
-            
-            let ec46hourlyToDaily = ec46hourly.makeDailyAggregator()
-            
-            let ec46weekly = try await EcmwfSeasDomain.ec46_weekly.makeWeeklyDeriverCached(variableType: EcmwfEC46VariableWeekly.self, lat: lat, lon: lon, elevation: elevation, mode: mode, options: options)!
-                        
-            let hourly = GenericReaderMultiSameType<ForecastVariable>(reader: [seas6hourly, ec46hourly])
-            let daily = GenericReaderMultiSameType<ForecastVariableDaily>(reader: [seas6hourlyToDaily, seas5daily, ec46hourlyToDaily])
-            return (hourly, daily, ec46weekly, seas6monthly)
-        case .ecmwf_seas5, .ecmwf_seas5_ensemble_mean:
-            let isEnsembleMean = self == .ecmwf_seas5_ensemble_mean
-            let seas5Domain: EcmwfSeasDomain = isEnsembleMean ? .seas5_ensemble_mean : .seas5
-            let seas5DailyDomain: EcmwfSeasDomain = isEnsembleMean ? .seas5_daily_ensemble_mean : .seas5_daily
-            
-            let seas5daily = try await seas5DailyDomain.makeDerivedDaily(variableType: EcmwfSeasVariableDailySingleLevel.self, lat: lat, lon: lon, elevation: elevation, mode: mode, options: options)!
-            let seas6hourly = try await seas5Domain.makeDerivedHourly(variableType: VariableOrSpread<EcmwfSeasVariableSingleLevel>.self, lat: lat, lon: lon, elevation: elevation, mode: mode, options: options)!
-            let seas6hourlyToDaily = seas6hourly.makeDailyAggregator()
-            
-            let seas6monthly = try await EcmwfSeasDomain.seas5_monthly.makeMonthlyDeriverCached(variableType: EcmwfSeasVariableMonthly.self, lat: lat, lon: lon, elevation: elevation, mode: mode, options: options)!
-            
-            let daily = GenericReaderMultiSameType<ForecastVariableDaily>(reader: [seas6hourlyToDaily, seas5daily])
-            return (seas6hourly, daily, nil, seas6monthly)
-        case .ecmwf_ec46, .ecmwf_ec46_ensemble_mean:
-            let isEnsembleMean = self == .ecmwf_ec46_ensemble_mean
-            let ec46Domain: EcmwfSeasDomain = isEnsembleMean ? .ec46_ensemble_mean : .ec46
-            
-            let ec46hourly = try await ec46Domain.makeDerivedHourly(variableType: VariableOrSpread<EcmwfEC46Variable6Hourly>.self, lat: lat, lon: lon, elevation: elevation, mode: mode, options: options)!
-            let ec46hourlyToDaily = ec46hourly.makeDailyAggregator()
-            let ec46weekly = try await EcmwfSeasDomain.ec46_weekly.makeWeeklyDeriverCached(variableType: EcmwfEC46VariableWeekly.self, lat: lat, lon: lon, elevation: elevation, mode: mode, options: options)!
-            
-            return (ec46hourly, ec46hourlyToDaily, ec46weekly, nil)
-            
-        case .CMCC_CM2_VHR4:
-            let reader = try await Cmip6Domain.CMCC_CM2_VHR4.makeReader(biasCorrection: biasCorrection, lat: lat, lon: lon, elevation: elevation, mode: mode, options: options)
-            return (nil, GenericReaderMulti<ForecastVariableDaily>(reader: [reader]), nil, nil)
-        case .FGOALS_f3_H:
-            let reader = try await Cmip6Domain.FGOALS_f3_H.makeReader(biasCorrection: biasCorrection, lat: lat, lon: lon, elevation: elevation, mode: mode, options: options)
-            return (nil, GenericReaderMulti<ForecastVariableDaily>(reader: [reader]), nil, nil)
-        case .HiRAM_SIT_HR:
-            let reader = try await Cmip6Domain.HiRAM_SIT_HR.makeReader(biasCorrection: biasCorrection, lat: lat, lon: lon, elevation: elevation, mode: mode, options: options)
-            return (nil, GenericReaderMulti<ForecastVariableDaily>(reader: [reader]), nil, nil)
-        case .MRI_AGCM3_2_S:
-            let reader = try await Cmip6Domain.MRI_AGCM3_2_S.makeReader(biasCorrection: biasCorrection, lat: lat, lon: lon, elevation: elevation, mode: mode, options: options)
-            return (nil, GenericReaderMulti<ForecastVariableDaily>(reader: [reader]), nil, nil)
-        case .EC_Earth3P_HR:
-            let reader = try await Cmip6Domain.EC_Earth3P_HR.makeReader(biasCorrection: biasCorrection, lat: lat, lon: lon, elevation: elevation, mode: mode, options: options)
-            return (nil, GenericReaderMulti<ForecastVariableDaily>(reader: [reader]), nil, nil)
-        case .MPI_ESM1_2_XR:
-            let reader = try await Cmip6Domain.MPI_ESM1_2_XR.makeReader(biasCorrection: biasCorrection, lat: lat, lon: lon, elevation: elevation, mode: mode, options: options)
-            return (nil, GenericReaderMulti<ForecastVariableDaily>(reader: [reader]), nil, nil)
-        case .NICAM16_8S:
-            let reader = try await Cmip6Domain.NICAM16_8S.makeReader(biasCorrection: biasCorrection, lat: lat, lon: lon, elevation: elevation, mode: mode, options: options)
-            return (nil, GenericReaderMulti<ForecastVariableDaily>(reader: [reader]), nil, nil)
-            
-        case .flood_best_match, .seamless_v4:
-            return try await Self.makeDailyReaders(domains: [GloFasDomain.seasonal, .consolidated, .intermediate, .forecast], variableType: GloFasVariable.self, lat: lat, lon: lon, elevation: elevation, mode: mode, options: options)
-        case .seamless_v3:
-            return try await Self.makeDailyReaders(domains: [GloFasDomain.seasonalv3, .consolidatedv3, .intermediatev3, .forecastv3], variableType: GloFasVariable.self, lat: lat, lon: lon, elevation: elevation, mode: mode, options: options)
-        case .forecast_v3:
-            return try await Self.makeDailyReaders(domains: [GloFasDomain.seasonalv3, .intermediatev3, .forecastv3], variableType: GloFasVariable.self, lat: lat, lon: lon, elevation: elevation, mode: mode, options: options)
-        case .consolidated_v3:
-            return try await Self.makeDailyReaders(domains: [GloFasDomain.consolidatedv3], variableType: GloFasVariable.self, lat: lat, lon: lon, elevation: elevation, mode: mode, options: options)
-        case .forecast_v4:
-            return try await Self.makeDailyReaders(domains: [GloFasDomain.seasonal, .intermediate, .forecast], variableType: GloFasVariable.self, lat: lat, lon: lon, elevation: elevation, mode: mode, options: options)
-        case .consolidated_v4:
-            return try await Self.makeDailyReaders(domains: [GloFasDomain.consolidated], variableType: GloFasVariable.self, lat: lat, lon: lon, elevation: elevation, mode: mode, options: options)
-        case .satellite_radiation_seamless:
-            if lon < -37.5 { // GOES-East at 75°W; midpoint with MSG at 0°
-                return try await GoesDomain.goes19.makeGenericHourlyDaily(variableType: GoesVariable.self, lat: lat, lon: lon, elevation: elevation, mode: mode, options: options)
-            }
-            if (-20..<60).contains(lon) { // DWD MTG on 0°
-                return try await DwdSisDomain.europe_africa_v4.makeGenericHourlyDaily(variableType: DwdSisVariable.self, lat: lat, lon: lon, elevation: elevation, mode: mode, options: options)
-            }
-            if (-60..<50).contains(lon) { // MSG on 0°
-                return try await EumetsatLsaSafDomain.msg.makeGenericHourlyDaily(variableType: EumetsatLsaSafVariable.self, lat: lat, lon: lon, elevation: elevation, mode: mode, options: options)
-            }
-            if (50..<90).contains(lon) { // IODC on 41.5°
-                return try await EumetsatLsaSafDomain.iodc.makeGenericHourlyDaily(variableType: EumetsatLsaSafVariable.self, lat: lat, lon: lon, elevation: elevation, mode: mode, options: options)
-            }
-            if (90...).contains(lon) { // Himawari on 140°
-                let reader = try await JaxaHimawariDomain.himawari_10min.makeDerivedHourly(variableType: JaxaHimawariVariable.self, lat: lat, lon: lon, elevation: elevation, mode: mode, options: options)
-                let reader70e = try await JaxaHimawariDomain.himawari_70e_10min.makeDerivedHourly(variableType: JaxaHimawariVariable.self, lat: lat, lon: lon, elevation: elevation, mode: mode, options: options)
-                let hourly = GenericReaderMultiSameType<ForecastVariable>(reader: [reader, reader70e].compactMap({$0}))
-                return (hourly, hourly.makeDailyAggregator(), nil, nil)
-            }
-            return (nil, nil, nil, nil)
-        case .jma_jaxa_himawari:
-            let reader = try await JaxaHimawariDomain.himawari_10min.makeDerivedHourly(variableType: JaxaHimawariVariable.self, lat: lat, lon: lon, elevation: elevation, mode: mode, options: options)
-              let redaer70e = try await JaxaHimawariDomain.himawari_70e_10min.makeDerivedHourly(variableType: JaxaHimawariVariable.self, lat: lat, lon: lon, elevation: elevation, mode: mode, options: options)
-            let hourly = GenericReaderMultiSameType<ForecastVariable>(reader: [reader, redaer70e].compactMap({$0}))
-            return (hourly, hourly.makeDailyAggregator(), nil, nil)
-        case .arpae_cosmo_seamless, .arpae_cosmo_2i, .arpae_cosmo_2i_ruc, .arpae_cosmo_5m:
-            throw ForecastApiError.generic(message: "ARPAE COSMO models are not available anymore")
-        default:
-            return nil
-        }
+        let plan = try await preparePlan(
+            options: options,
+            biasCorrection: biasCorrection,
+            include15Min: include15Min
+        )
+        return try await plan.bind(lat: lat, lon: lon, elevation: elevation, mode: mode, locationIndex: 0)
     }
     
     func getReaders(gridpoint: Int, options: GenericReaderOptions) async throws -> ForecastReaderResult {
@@ -2351,32 +2069,11 @@ enum MultiDomains: String, StringEnumHashable, RawRepresentableString, CaseItera
 
     /// Reuse the resolved mapping for every cell of a bounding-box request.
     func getReaders(gridpoint: Int, mapping: DomainReaderMapping?, options: GenericReaderOptions) async throws -> ForecastReaderResult {
-        guard let mapping,
-              let gridForBoundingBoxRequests = mapping.gridForBoundingBoxRequests else {
+        guard let mapping, mapping.gridForBoundingBoxRequests != nil else {
             return (nil, nil, nil, nil)
         }
-        let coordinate = gridForBoundingBoxRequests.grid.getCoordinates(gridpoint: gridpoint)
-        var unavailableRun: ForecastApiError?
-        let readers: [any GenericReaderOptionalProtocol<ForecastVariable>] = try await mapping.primary.asyncCompactMap { source in
-            do {
-                switch source {
-                case .domain(let domain, let variable):
-                    let position = domain.domainRegistry == gridForBoundingBoxRequests.domainRegistry ? gridpoint : domain.grid.findPoint(lat: coordinate.latitude, lon: coordinate.longitude)
-                    guard let position else { return nil }
-                    return try await domain.makeDerivedHourly(variableType: variable, position: position, modelCoordinates: coordinate, options: options)
-                case .mixedBeforeDerivation(let group):
-                    return try await group.makeReader(selection: .outputGridCell(latitude: coordinate.latitude, longitude: coordinate.longitude), elevation: .nan, options: options)?.reader
-                }
-            } catch let error as ForecastApiError {
-                guard case .modelRunUnavailable = error else { throw error }
-                unavailableRun = unavailableRun ?? error
-                return nil
-            }
-        }
-        if readers.isEmpty, let error = unavailableRun { throw error }
-        // Keep an empty reader so an unmapped output cell still produces null forecast columns.
-        let hourly = GenericReaderMultiSameType<ForecastVariable>(reader: readers, prefetchAllReaders: mapping.prefetchAllReaders, smoothTransitions: mapping.smoothTransitions)
-        return (hourly, hourly.makeDailyAggregator(), nil, nil)
+        let stack = try await mapping.prepare(options: options)
+        return try await stack.bindGridpoint(gridpoint, locationIndex: 0)
     }
 
     func genericDomain() async throws -> (any GenericDomain)? {
