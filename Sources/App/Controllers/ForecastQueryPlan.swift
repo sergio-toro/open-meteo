@@ -479,6 +479,9 @@ final class PreparedSourceStack {
     let prefetchAllReaders: Bool
     let smoothTransitions: Bool
     let requirePrimaryCoverage: Bool
+    /// First primary source without the requested run. Bounding-box cells that no other primary source
+    /// covers report it, as the per-cell path did.
+    private let missingPrimaryRun: ForecastApiError?
 
     init(
         mapping: MultiDomains.DomainReaderMapping,
@@ -486,6 +489,8 @@ final class PreparedSourceStack {
         context: RequestPlanContext
     ) async throws {
         var missingPrimaryRun: ForecastApiError?
+        /// Bounding-box cells checked the primary sources in forward order: keep the first one missing in that order.
+        var firstMissingPrimaryRun: ForecastApiError?
         var anyPrimaryRunAvailable = false
         let preparedPrimary: [any PreparedHourlySourceProtocol] = try await mapping.primary.reversed().asyncCompactMap { source in
             let prepared = try await source.prepareHourlySource(options: options, context: context)
@@ -494,6 +499,7 @@ final class PreparedSourceStack {
                 return prepared
             }
             missingPrimaryRun = missingPrimaryRun ?? prepared.unavailableRun
+            firstMissingPrimaryRun = prepared.unavailableRun ?? firstMissingPrimaryRun
             return nil
         }.reversed()
 
@@ -502,6 +508,7 @@ final class PreparedSourceStack {
         }
 
         self.primary = preparedPrimary
+        self.missingPrimaryRun = firstMissingPrimaryRun
         self.unvalidatedSecondary = mapping.secondary
         self.options = options
         self.context = context
@@ -616,6 +623,9 @@ final class PreparedSourceStack {
                 coordinate: coordinate,
                 locationIndex: locationIndex
             )
+        }
+        if readers.isEmpty, let missingPrimaryRun {
+            throw missingPrimaryRun
         }
         let hourly = GenericReaderMultiSameType<ForecastVariable>(
             reader: readers,
@@ -1297,9 +1307,10 @@ final class PreparedDailyStack<Domain: GenericDomain, Variable: GenericVariable>
         options: GenericReaderOptions,
         context: RequestPlanContext
     ) async throws {
-        self.domains = try await domains.asyncMap {
+        // Validate runs in the order the per-location path did (lowest priority last), so the same domain is reported.
+        self.domains = try await Array(domains.reversed().asyncMap {
             try await PreparedDomain<Domain, Variable>(domain: $0, options: options, context: context)
-        }
+        }.reversed())
     }
 
     func bind(

@@ -9,6 +9,22 @@ import OmTime
 /// request. It holds no global state, requires no locks or background timers, and disappears with the
 /// request once streaming finishes.
 final class RequestPlanContext {
+    /// Upper bound for decoded spatial segments kept by all prepared domains of one request.
+    static let defaultMaxSlabBytes: Int = {
+        if let mb = ProcessInfo.processInfo.environment["PLAN_MAX_SLAB_MB"].flatMap(Int.init), mb >= 0 {
+            return mb * 1024 * 1024
+        }
+        return 64 * 1024 * 1024
+    }()
+
+    let maxSlabBytes: Int
+    /// Bytes of decoded spatial segments currently held by the prepared domains of this request.
+    fileprivate(set) var slabBytes = 0
+
+    init(maxSlabBytes: Int = RequestPlanContext.defaultMaxSlabBytes) {
+        self.maxSlabBytes = maxSlabBytes
+    }
+
     private struct StaticFileKey: Hashable {
         let domain: DomainRegistry
         let type: ReaderStaticVariable
@@ -107,119 +123,84 @@ final class PreparedDomain<Domain: GenericDomain, Variable: GenericVariable> {
     }
 
     final class PreparedSeriesDirectory {
+        private enum PayloadSlot: Hashable {
+            case chunk(Int)
+            case year(Int)
+            case master
+            case rolling
+        }
+
         let slotId: Int
         let directory: OmFileSystemManager.SeriesDirectory
-        private var chunks = [Int: OpenedPayloadState]()
-        private var years = [Int: OpenedPayloadState]()
-        private var master: OpenedPayloadState?
-        private var rolling: OpenedPayloadState?
+        private var payloads = [PayloadSlot: OpenedPayloadState]()
 
         init(slotId: Int, directory: OmFileSystemManager.SeriesDirectory) {
             self.slotId = slotId
             self.directory = directory
         }
 
-        private var canRetainLocalPayloadsDirectly: Bool {
-            directory.remote == nil
-        }
-
         func withChunk<R>(index: Int, fn: (OmFileLocalRemoteOmReader) async throws -> R) async throws -> R? {
             if let local = directory.local, !local.index.chunkRange.isEmpty, index >= local.index.chunkRange.upperBound {
                 return nil
             }
-            guard canRetainLocalPayloadsDirectly else {
-                return try await directory.withChunk(index: index, payloadType: OmFileType.self, fn: fn)
-            }
-            if let state = chunks[index] {
-                switch state {
-                case .missing:
-                    return nil
-                case .present(let omFile):
-                    do {
-                        return try await fn(omFile)
-                    } catch where error.isStaleFileRead {
-                        chunks.removeValue(forKey: index)
-                    }
-                }
-            }
-            guard let opened = try await directory.withChunk(index: index, payloadType: OmFileType.self, fn: { $0 }) else {
-                chunks[index] = .missing
-                return nil
-            }
-            chunks[index] = .present(opened)
-            return try await fn(opened)
+            return try await withPayload(.chunk(index), fn: fn)
         }
 
         func withYear<R>(year: Int, fn: (OmFileLocalRemoteOmReader) async throws -> R) async throws -> R? {
-            guard canRetainLocalPayloadsDirectly else {
-                return try await directory.withYear(year: year, payloadType: OmFileType.self, fn: fn)
-            }
-            if let state = years[year] {
-                switch state {
-                case .missing:
-                    return nil
-                case .present(let omFile):
-                    do {
-                        return try await fn(omFile)
-                    } catch where error.isStaleFileRead {
-                        years.removeValue(forKey: year)
-                    }
-                }
-            }
-            guard let opened = try await directory.withYear(year: year, payloadType: OmFileType.self, fn: { $0 }) else {
-                years[year] = .missing
-                return nil
-            }
-            years[year] = .present(opened)
-            return try await fn(opened)
+            try await withPayload(.year(year), fn: fn)
         }
 
         func withMaster<R>(fn: (OmFileLocalRemoteOmReader) async throws -> R) async throws -> R? {
-            guard canRetainLocalPayloadsDirectly else {
-                return try await directory.withMaster(payloadType: OmFileType.self, fn: fn)
-            }
-            if let state = master {
-                switch state {
-                case .missing:
-                    return nil
-                case .present(let omFile):
-                    do {
-                        return try await fn(omFile)
-                    } catch where error.isStaleFileRead {
-                        master = nil
-                    }
-                }
-            }
-            guard let opened = try await directory.withMaster(payloadType: OmFileType.self, fn: { $0 }) else {
-                master = .missing
-                return nil
-            }
-            master = .present(opened)
-            return try await fn(opened)
+            try await withPayload(.master, fn: fn)
         }
 
         func withRolling<R>(fn: (OmFileLocalRemoteOmReader) async throws -> R) async throws -> R? {
-            guard canRetainLocalPayloadsDirectly else {
+            try await withPayload(.rolling, fn: fn)
+        }
+
+        /// Read through the series directory, which retries once on a reopened file after ESTALE/EIO
+        /// and falls back from a missing local file to its remote copy.
+        private func withDirectory<R>(_ slot: PayloadSlot, fn: (OmFileLocalRemoteOmReader) async throws -> R) async throws -> R? {
+            switch slot {
+            case .chunk(let index):
+                return try await directory.withChunk(index: index, payloadType: OmFileType.self, fn: fn)
+            case .year(let year):
+                return try await directory.withYear(year: year, payloadType: OmFileType.self, fn: fn)
+            case .master:
+                return try await directory.withMaster(payloadType: OmFileType.self, fn: fn)
+            case .rolling:
                 return try await directory.withRolling(payloadType: OmFileType.self, fn: fn)
             }
-            if let state = rolling {
-                switch state {
-                case .missing:
-                    return nil
-                case .present(let omFile):
-                    do {
-                        return try await fn(omFile)
-                    } catch where error.isStaleFileRead {
-                        rolling = nil
-                    }
-                }
+        }
+
+        /// Local payloads are opened once per request and kept for its duration. A stale read
+        /// (file replaced on shared storage) drops the retained payload and repeats the read through
+        /// the directory, so it gets the same single retry on a reopened file as an uncached read.
+        /// Remote payloads always take the directory path.
+        private func withPayload<R>(_ slot: PayloadSlot, fn: (OmFileLocalRemoteOmReader) async throws -> R) async throws -> R? {
+            guard directory.remote == nil else {
+                return try await withDirectory(slot, fn: fn)
             }
-            guard let opened = try await directory.withRolling(payloadType: OmFileType.self, fn: { $0 }) else {
-                rolling = .missing
+            let omFile: OmFileLocalRemoteOmReader
+            switch payloads[slot] {
+            case .missing:
                 return nil
+            case .present(let retained):
+                omFile = retained
+            case nil:
+                guard let opened = try await withDirectory(slot, fn: { $0 }) else {
+                    payloads[slot] = .missing
+                    return nil
+                }
+                payloads[slot] = .present(opened)
+                omFile = opened
             }
-            rolling = .present(opened)
-            return try await fn(opened)
+            do {
+                return try await fn(omFile)
+            } catch where error.isStaleFileRead {
+                payloads.removeValue(forKey: slot)
+                return try await withDirectory(slot, fn: fn)
+            }
         }
     }
 
@@ -252,8 +233,8 @@ final class PreparedDomain<Domain: GenericDomain, Variable: GenericVariable> {
     private var activeSlabs = [SlabKey: [Float]]()
     private var slabFifo = [SlabKey]()
     private var slabFifoHead = 0
+    /// Bytes held by this domain; the request-wide budget is `RequestPlanContext.maxSlabBytes`.
     private(set) var activeSlabBytes = 0
-    let maxSlabBytes: Int
 
     /// Diagnostic counters for unit tests verifying single-resolution and liveness invariants.
     private(set) var resolvedSeriesCount = 0
@@ -262,8 +243,7 @@ final class PreparedDomain<Domain: GenericDomain, Variable: GenericVariable> {
     init(
         domain: Domain,
         options: GenericReaderOptions,
-        context: RequestPlanContext,
-        maxSlabBytes: Int = 64 * 1024 * 1024
+        context: RequestPlanContext
     ) async throws {
         try await options.validateRun(domain: domain)
         self.domain = domain
@@ -271,7 +251,6 @@ final class PreparedDomain<Domain: GenericDomain, Variable: GenericVariable> {
         self.run = options.run
         self.context = context
         self.elevationFile = await context.getStaticFile(domain: domain, type: .elevation)
-        self.maxSlabBytes = maxSlabBytes
     }
 
     private func recordBoundPosition(_ position: Int, locationIndex: Int) {
@@ -415,32 +394,39 @@ final class PreparedDomain<Domain: GenericDomain, Variable: GenericVariable> {
             return
         }
         for key in keys {
-            if let removed = activeSlabs.removeValue(forKey: key) {
-                activeSlabBytes -= removed.count * MemoryLayout<Float>.stride
-            }
+            removeSlab(key)
         }
     }
 
+    private func removeSlab(_ key: SlabKey) {
+        guard let removed = activeSlabs.removeValue(forKey: key) else { return }
+        let bytes = removed.count * MemoryLayout<Float>.stride
+        activeSlabBytes -= bytes
+        context.slabBytes -= bytes
+    }
+
+    /// Keep a decoded segment until `endLocation` has been written. Segments of this domain are
+    /// evicted oldest first when the request-wide budget is exhausted; if that is not enough
+    /// (other domains hold the budget), the segment is not kept and later locations decode it again.
     private func insertSlab(_ key: SlabKey, data: [Float], endLocation: Int) {
+        guard activeSlabs[key] == nil else { return }
         let bytes = data.count * MemoryLayout<Float>.stride
-        guard bytes <= maxSlabBytes else { return }
-        while activeSlabBytes + bytes > maxSlabBytes, slabFifoHead < slabFifo.count {
+        guard bytes <= context.maxSlabBytes else { return }
+        while context.slabBytes + bytes > context.maxSlabBytes, slabFifoHead < slabFifo.count {
             let victim = slabFifo[slabFifoHead]
             slabFifoHead += 1
-            if let removed = activeSlabs.removeValue(forKey: victim) {
-                activeSlabBytes -= removed.count * MemoryLayout<Float>.stride
-            }
+            removeSlab(victim)
         }
         if slabFifoHead > 256, slabFifoHead * 2 >= slabFifo.count {
             slabFifo.removeFirst(slabFifoHead)
             slabFifoHead = 0
         }
-        if activeSlabs[key] == nil {
-            activeSlabs[key] = data
-            activeSlabBytes += bytes
-            slabFifo.append(key)
-            slabsByEndLocation[endLocation, default: []].append(key)
-        }
+        guard context.slabBytes + bytes <= context.maxSlabBytes else { return }
+        activeSlabs[key] = data
+        activeSlabBytes += bytes
+        context.slabBytes += bytes
+        slabFifo.append(key)
+        slabsByEndLocation[endLocation, default: []].append(key)
     }
 
     func prefetch(
