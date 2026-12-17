@@ -1,5 +1,6 @@
 import Foundation
 import OmFileFormat
+import Synchronization
 
 /**
  Memory mapped file that skips `madvise(MADV_WILLNEED)` for kernel pages that were prefetched recently.
@@ -44,7 +45,13 @@ public struct MmapFileDeduplicatedPrefetch: OmFileReaderBackend, Sendable {
             file.prefetchData(offset: offset, count: count, advice: .willneed)
             return
         }
-        let missing = await prefetchedPages.markPrefetched(pages: UInt32(pages.lowerBound)..<upperPage)
+        let range = UInt32(pages.lowerBound)..<upperPage
+        let now = DispatchTime.now().uptimeNanoseconds
+        if prefetchedPages.lastMarkedContains(range, now: now) {
+            return
+        }
+        let (missing, validFor) = await prefetchedPages.markPrefetched(pages: range)
+        prefetchedPages.setLastMarked(range, validUntil: now &+ UInt64(validFor.components.seconds) &* 1_000_000_000 &+ UInt64(validFor.components.attoseconds / 1_000_000_000))
         for run in missing {
             let start = max(offset, Int(run.lowerBound) * pageSize)
             let end = min(offset + count, Int(run.upperBound) * pageSize)
@@ -103,10 +110,36 @@ actor PrefetchedPages {
         previous.capacity + current.capacity
     }
 
-    /// Mark `pages` as prefetched. Returns the runs of consecutive pages that were not prefetched recently and still need an advice.
-    /// Returns an empty array if every page was prefetched recently.
-    func markPrefetched(pages: Range<UInt32>, now: ContinuousClock.Instant = .now) -> [Range<UInt32>] {
+    /// The last page range marked by `markPrefetched` and until when it is certainly tracked: start page (32 bits), page count - 1 (12 bits)
+    /// and a deadline in units of 2^30 ns modulo 2^20 (20 bits). Lets consecutive prefetches of the same pages skip the actor.
+    nonisolated let lastMarked = Atomic<UInt64>(0)
+
+    /// True if `pages` lie within the last marked range and that range is still tracked at `now` (uptime nanoseconds)
+    nonisolated func lastMarkedContains(_ pages: Range<UInt32>, now: UInt64) -> Bool {
+        let packed = lastMarked.load(ordering: .relaxed)
+        guard packed != 0 else {
+            return false
+        }
+        let start = UInt64(packed >> 32)
+        let end = start + ((packed >> 20) & 0xfff) + 1
+        let remaining = ((packed & 0xfffff) &- (now >> 30)) & 0xfffff
+        return UInt64(pages.lowerBound) >= start && UInt64(pages.upperBound) <= end && remaining > 0 && remaining < 0x80000
+    }
+
+    /// Remember `pages` as the last marked range, tracked until `validUntil` (uptime nanoseconds). Ranges over 4096 pages are not stored.
+    nonisolated func setLastMarked(_ pages: Range<UInt32>, validUntil: UInt64) {
+        guard !pages.isEmpty, pages.count <= 4096 else {
+            return
+        }
+        let packed = UInt64(pages.lowerBound) << 32 | UInt64(pages.count - 1) << 20 | ((validUntil >> 30) & 0xfffff)
+        lastMarked.store(packed, ordering: .relaxed)
+    }
+
+    /// Mark `pages` as prefetched. Returns the runs of consecutive pages that were not prefetched recently and still need an advice,
+    /// and how long all of `pages` stay tracked (until the next rotation). Returns no runs if every page was prefetched recently.
+    func markPrefetched(pages: Range<UInt32>, now: ContinuousClock.Instant = .now) -> (missing: [Range<UInt32>], validFor: Duration) {
         rotate(now: now)
+        let validFor = rotationInterval - lastSwappedAt.duration(to: now)
         var missing = [Range<UInt32>]()
         var runStart: UInt32? = nil
         for page in pages {
@@ -129,7 +162,7 @@ actor PrefetchedPages {
         if let start = runStart {
             missing.append(start..<pages.upperBound)
         }
-        return missing
+        return (missing, validFor)
     }
 
     private func rotate(now: ContinuousClock.Instant) {

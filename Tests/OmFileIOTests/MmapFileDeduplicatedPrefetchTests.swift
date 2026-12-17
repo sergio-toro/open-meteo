@@ -41,42 +41,57 @@ extension AtomicBlockCache {
     @Test func deduplicatesWithinInterval() async {
         let start = ContinuousClock.now
         let pages = PrefetchedPages(rotationInterval: .seconds(60), now: start)
-        #expect(await pages.markPrefetched(pages: 0..<4, now: start) == [0..<4])
-        #expect(await pages.markPrefetched(pages: 0..<4, now: start + .seconds(30)) == [])
+        #expect(await pages.markPrefetched(pages: 0..<4, now: start).missing == [0..<4])
+        #expect(await pages.markPrefetched(pages: 0..<4, now: start + .seconds(30)).missing == [])
         // Only the new pages of an overlapping range are returned
-        #expect(await pages.markPrefetched(pages: 2..<8, now: start + .seconds(59)) == [4..<8])
+        #expect(await pages.markPrefetched(pages: 2..<8, now: start + .seconds(59)).missing == [4..<8])
         #expect(await pages.trackedPages == 8)
     }
 
     @Test func returnsEachRunOfMissingPages() async {
         let start = ContinuousClock.now
         let pages = PrefetchedPages(rotationInterval: .seconds(60), now: start)
-        #expect(await pages.markPrefetched(pages: 2..<3, now: start) == [2..<3])
-        #expect(await pages.markPrefetched(pages: 5..<6, now: start) == [5..<6])
-        #expect(await pages.markPrefetched(pages: 0..<8, now: start) == [0..<2, 3..<5, 6..<8])
-        #expect(await pages.markPrefetched(pages: 0..<8, now: start) == [])
+        #expect(await pages.markPrefetched(pages: 2..<3, now: start).missing == [2..<3])
+        #expect(await pages.markPrefetched(pages: 5..<6, now: start).missing == [5..<6])
+        #expect(await pages.markPrefetched(pages: 0..<8, now: start).missing == [0..<2, 3..<5, 6..<8])
+        #expect(await pages.markPrefetched(pages: 0..<8, now: start).missing == [])
     }
 
     @Test func rotatesEveryInterval() async {
         let start = ContinuousClock.now
         let pages = PrefetchedPages(rotationInterval: .seconds(60), now: start)
-        #expect(await pages.markPrefetched(pages: 0..<4, now: start) == [0..<4])
+        #expect(await pages.markPrefetched(pages: 0..<4, now: start).missing == [0..<4])
         // First rotation: pages move to `previous` and are still deduplicated
-        #expect(await pages.markPrefetched(pages: 4..<6, now: start + .seconds(61)) == [4..<6])
-        #expect(await pages.markPrefetched(pages: 0..<6, now: start + .seconds(62)) == [])
+        #expect(await pages.markPrefetched(pages: 4..<6, now: start + .seconds(61)).missing == [4..<6])
+        #expect(await pages.markPrefetched(pages: 0..<6, now: start + .seconds(62)).missing == [])
         #expect(await pages.trackedPages == 6)
         // Second rotation: pages 0..<4 are dropped, 4..<6 move to `previous`
-        #expect(await pages.markPrefetched(pages: 0..<6, now: start + .seconds(122)) == [0..<4])
+        #expect(await pages.markPrefetched(pages: 0..<6, now: start + .seconds(122)).missing == [0..<4])
         #expect(await pages.trackedPages == 6)
         // Idle for more than two intervals: both sets are cleared
-        #expect(await pages.markPrefetched(pages: 0..<1, now: start + .seconds(300)) == [0..<1])
+        #expect(await pages.markPrefetched(pages: 0..<1, now: start + .seconds(300)).missing == [0..<1])
         #expect(await pages.trackedPages == 1)
+    }
+
+    @Test func lastMarkedRangeFastPath() {
+        let pages = PrefetchedPages(rotationInterval: .seconds(60))
+        let now: UInt64 = 5_000 * 1_000_000_000
+        #expect(!pages.lastMarkedContains(0..<1, now: now))
+        pages.setLastMarked(10..<20, validUntil: now + 10_000_000_000)
+        #expect(pages.lastMarkedContains(12..<15, now: now))
+        #expect(pages.lastMarkedContains(10..<20, now: now + 5_000_000_000))
+        #expect(!pages.lastMarkedContains(5..<12, now: now))
+        #expect(!pages.lastMarkedContains(19..<21, now: now))
+        #expect(!pages.lastMarkedContains(12..<15, now: now + 11_000_000_000))
+        // Bulk ranges are not stored
+        pages.setLastMarked(0..<5000, validUntil: now + 10_000_000_000)
+        #expect(!pages.lastMarkedContains(0..<1, now: now))
     }
 
     @Test func releasesCapacityAfterBurst() async {
         let start = ContinuousClock.now
         let pages = PrefetchedPages(rotationInterval: .seconds(60), now: start)
-        #expect(await pages.markPrefetched(pages: 0..<100_000, now: start) == [0..<100_000])
+        #expect(await pages.markPrefetched(pages: 0..<100_000, now: start).missing == [0..<100_000])
         #expect(await pages.capacity >= 100_000)
         // Light traffic afterwards: the burst moves to `previous`, then is dropped instead of kept as spare capacity
         _ = await pages.markPrefetched(pages: 200_000..<200_001, now: start + .seconds(61))
@@ -92,7 +107,7 @@ extension AtomicBlockCache {
                 group.addTask {
                     // Overlapping ranges in different orders
                     let start = UInt32(task % 8) * 100
-                    return await pages.markPrefetched(pages: start..<(start + 300))
+                    return await pages.markPrefetched(pages: start..<(start + 300)).missing
                 }
             }
             var all = [Range<UInt32>]()
