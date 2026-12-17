@@ -61,6 +61,82 @@ struct GenericReaderMixerByVariableName<Variable: GenericVariable>: GenericReade
     }
 }
 
+/// Request-scoped memoized variable mapping from `PrimaryVariable` to `SupplementalVariable?`.
+final class SupplementalVariableMap<PrimaryVariable: GenericVariable, SupplementalVariable: GenericVariable> {
+    private var primaryToSupplemental = [PrimaryVariable: SupplementalVariable?]()
+
+    func supplemental(for primary: PrimaryVariable) -> SupplementalVariable? {
+        if let cached = primaryToSupplemental[primary] {
+            return cached
+        }
+        let resolved = SupplementalVariable(rawValue: primary.rawValue)
+        primaryToSupplemental[primary] = .some(resolved)
+        return resolved
+    }
+}
+
+/// Typed two-domain raw mixer for `SupplementalReaderGroup` that avoids existential dispatch and
+/// per-location string formatting/parsing on `VariableSchemaUnion`.
+struct SupplementalReaderMixer<
+    PrimaryReader: GenericReaderProtocol,
+    SupplementalReader: GenericReaderProtocol
+>: GenericReaderProtocol where PrimaryReader.MixingVar: GenericVariable, SupplementalReader.MixingVar: GenericVariable {
+    typealias PrimaryVariable = PrimaryReader.MixingVar
+    typealias SupplementalVariable = SupplementalReader.MixingVar
+    typealias MixingVar = VariableSchemaUnion<PrimaryVariable, SupplementalVariable>
+
+    let primary: PrimaryReader
+    let supplemental: SupplementalReader?
+    let variableMap: SupplementalVariableMap<PrimaryVariable, SupplementalVariable>
+
+    var modelLat: Float { primary.modelLat }
+    var modelLon: Float { primary.modelLon }
+    var modelElevation: ElevationOrSea { primary.modelElevation }
+    var targetElevation: Float { primary.targetElevation }
+    var modelDtSeconds: Int { primary.modelDtSeconds }
+
+    func getStatic(type: ReaderStaticVariable) async throws -> Float? {
+        try await primary.getStatic(type: type)
+    }
+
+    func releaseCache() {
+        supplemental?.releaseCache()
+        primary.releaseCache()
+    }
+
+    func prefetchData(variable: MixingVar, time: TimerangeDtAndSettings) async throws {
+        switch variable {
+        case .primary(let p):
+            if let supplemental, let s = variableMap.supplemental(for: p) {
+                try await supplemental.prefetchData(variable: s, time: time)
+            }
+            try await primary.prefetchData(variable: p, time: time)
+        case .supplemental(let s):
+            try await supplemental?.prefetchData(variable: s, time: time)
+        }
+    }
+
+    func get(variable: MixingVar, time: TimerangeDtAndSettings) async throws -> DataAndUnit {
+        switch variable {
+        case .primary(let p):
+            let primaryValue = try await primary.get(variable: p, time: time)
+            if !primaryValue.data.containsNaN() {
+                return primaryValue
+            }
+            guard let supplemental, let s = variableMap.supplemental(for: p) else {
+                return primaryValue
+            }
+            let supplementalValue = try await supplemental.get(variable: s, time: time)
+            return primaryValue.combined(withLowerPriority: supplementalValue)
+        case .supplemental(let s):
+            guard let supplemental else {
+                return DataAndUnit(Array(repeating: .nan, count: time.time.count), variable.unit)
+            }
+            return try await supplemental.get(variable: s, time: time)
+        }
+    }
+}
+
 extension GenericReaderMixerRaw {
     var modelLat: Float {
         reader.last?.modelLat ?? .nan

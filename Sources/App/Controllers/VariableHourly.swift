@@ -886,22 +886,23 @@ private struct VariableHourlyDerivationCompatibility {
     }
 }
 
-struct VariableHourlyDeriver<Reader: GenericReaderProtocol>: GenericDeriverProtocol {
-    typealias VariableOpt = ForecastVariable
-
-    let reader: Reader
+/// Request-scoped compiled derivation table for one `VariableHourlyDeriver<Reader>` source.
+///
+/// Compiles each requested `ForecastVariable`'s `DerivedMapping<Reader.MixingVar>` graph at most once
+/// per request (separately for locations requiring >100 m elevation snow/rain cutoffs), avoiding
+/// repeated variable-name parsing and closure allocation across hundreds of coordinates without any
+/// process-wide mutable cache or lock.
+final class HourlyDeriverPlan<Reader: GenericReaderProtocol> {
     let options: GenericReaderOptions
-    private let compatibility: VariableHourlyDerivationCompatibility
-    private let pressureLevelInterpolations: [Int: SurroundingPressureLevels]
-    /// Correct wind direction for HRRR and NAM models on the demand
-    private let trueNorth: Float?
+    let compatibility: VariableHourlyDerivationCompatibility
+    let pressureLevelInterpolations: [Int: SurroundingPressureLevels]
+    let windProjection: LambertConformalConicProjection?
 
-    init(
-        reader: Reader,
-        options: GenericReaderOptions,
-        domainRegistry: DomainRegistry
-    ) {
-        self.reader = reader
+    private var standard = [ForecastVariable: DerivedMapping<Reader.MixingVar>?]()
+    private var elevationCorrected = [ForecastVariable: DerivedMapping<Reader.MixingVar>?]()
+    private(set) var compiledMappingCount = 0
+
+    init(options: GenericReaderOptions, domainRegistry: DomainRegistry) {
         self.options = options
         self.compatibility = .init(domain: domainRegistry)
         self.pressureLevelInterpolations = pressureLevelInterpolationTable[domainRegistry] ?? [:]
@@ -912,12 +913,75 @@ struct VariableHourlyDeriver<Reader: GenericReaderProtocol>: GenericDeriverProto
         case .ncep_nam_conus: windGridDomain = .nam_conus
         default: windGridDomain = nil
         }
-        if let grid = windGridDomain?.grid as? ProjectionGrid<LambertConformalConicProjection> {
-            // Stored U/V are grid-relative. HRRR models need to be corrected for true north
-            trueNorth = -grid.projection.n * (reader.modelLon - grid.projection.λ0_dec)
+        self.windProjection = (windGridDomain?.grid as? ProjectionGrid<LambertConformalConicProjection>)?.projection
+    }
+
+    func mapping(for variable: ForecastVariable, correctsElevation: Bool) -> DerivedMapping<Reader.MixingVar>? {
+        if correctsElevation {
+            if let cached = elevationCorrected[variable] {
+                return cached
+            }
+            compiledMappingCount += 1
+            let built = VariableHourlyMappingBuilder<Reader>(plan: self, correctsElevation: true).getDeriverMap(variable: variable)
+            elevationCorrected[variable] = .some(built)
+            return built
         } else {
-            trueNorth = nil
+            if let cached = standard[variable] {
+                return cached
+            }
+            compiledMappingCount += 1
+            let built = VariableHourlyMappingBuilder<Reader>(plan: self, correctsElevation: false).getDeriverMap(variable: variable)
+            standard[variable] = .some(built)
+            return built
         }
+    }
+}
+
+struct VariableHourlyDeriver<Reader: GenericReaderProtocol>: GenericDeriverProtocol {
+    typealias VariableOpt = ForecastVariable
+
+    let reader: Reader
+    let plan: HourlyDeriverPlan<Reader>
+    var options: GenericReaderOptions { plan.options }
+
+    init(
+        reader: Reader,
+        plan: HourlyDeriverPlan<Reader>
+    ) {
+        self.reader = reader
+        self.plan = plan
+    }
+
+    init(
+        reader: Reader,
+        options: GenericReaderOptions,
+        domainRegistry: DomainRegistry
+    ) {
+        self.reader = reader
+        self.plan = HourlyDeriverPlan(options: options, domainRegistry: domainRegistry)
+    }
+
+    func getDeriverMap(variable: ForecastVariable) -> DerivedMapping<Reader.MixingVar>? {
+        let correctsElevation = abs(reader.modelElevation.numeric - reader.targetElevation) > 100
+        return plan.mapping(for: variable, correctsElevation: correctsElevation)
+    }
+}
+
+/// Location-independent derivation graph compiler. Has no `reader` property, so the Swift compiler
+/// statically guarantees that no closure accidentally captures a specific coordinate's reader.
+struct VariableHourlyMappingBuilder<Reader: GenericReaderProtocol> {
+    let options: GenericReaderOptions
+    let compatibility: VariableHourlyDerivationCompatibility
+    let pressureLevelInterpolations: [Int: SurroundingPressureLevels]
+    let windProjection: LambertConformalConicProjection?
+    let correctsElevation: Bool
+
+    init(plan: HourlyDeriverPlan<Reader>, correctsElevation: Bool) {
+        self.options = plan.options
+        self.compatibility = plan.compatibility
+        self.pressureLevelInterpolations = plan.pressureLevelInterpolations
+        self.windProjection = plan.windProjection
+        self.correctsElevation = correctsElevation
     }
 
     private func convectivePrecipitationInput() -> DerivedMapping<Reader.MixingVar>.RawOrMapped? {
@@ -1079,7 +1143,7 @@ struct VariableHourlyDeriver<Reader: GenericReaderProtocol>: GenericDeriverProto
             return .windDirection(
                 u: pressureLevelInput(.wind_u_component, at: pressure.level),
                 v: pressureLevelInput(.wind_v_component, at: pressure.level),
-                trueNorth: trueNorth
+                windProjection: windProjection
             )
         case .dew_point:
             guard
@@ -1176,9 +1240,11 @@ struct VariableHourlyDeriver<Reader: GenericReaderProtocol>: GenericDeriverProto
 
         if variable == .diffuse_radiation, compatibility.estimatesDiffuseRadiationFromShortwave {
             guard let shortwave = shortwaveRadiationInput() else { return nil }
-            return .one(shortwave) { shortwave, time in
-                let diffuse = Zensun.calculateDiffuseRadiationBackwards(shortwaveRadiation: shortwave.data, latitude: reader.modelLat, longitude: reader.modelLon, timerange: time.time)
-                return DataAndUnit(diffuse, shortwave.unit)
+            return .located { reader in
+                .one(shortwave) { shortwave, time in
+                    let diffuse = Zensun.calculateDiffuseRadiationBackwards(shortwaveRadiation: shortwave.data, latitude: reader.modelLat, longitude: reader.modelLon, timerange: time.time)
+                    return DataAndUnit(diffuse, shortwave.unit)
+                }
             }
         }
 
@@ -1194,7 +1260,7 @@ struct VariableHourlyDeriver<Reader: GenericReaderProtocol>: GenericDeriverProto
         }
 
         // corrections if elevation difference exceeds 100m
-        if abs(reader.modelElevation.numeric - reader.targetElevation) > 100 {
+        if correctsElevation {
             switch variable {
             case .snowfall_water_equivalent:
                 if let snowfall = rawVariable,
@@ -1386,7 +1452,7 @@ struct VariableHourlyDeriver<Reader: GenericReaderProtocol>: GenericDeriverProto
         case .winddirection_10m:
             return getDeriverMap(variable: .wind_direction_10m)
         case .wind_direction_10m:
-            return .windDirection(u: Reader.variableFromString("wind_u_component_10m"), v: Reader.variableFromString("wind_v_component_10m"), trueNorth: trueNorth, swapUVComponents: compatibility.swapUVComponents)
+            return .windDirection(u: Reader.variableFromString("wind_u_component_10m"), v: Reader.variableFromString("wind_v_component_10m"), windProjection: windProjection, swapUVComponents: compatibility.swapUVComponents)
         case .windspeed_20m:
             return getDeriverMap(variable: .wind_speed_20m)
         case .wind_speed_20m:
@@ -1394,11 +1460,11 @@ struct VariableHourlyDeriver<Reader: GenericReaderProtocol>: GenericDeriverProto
         case .winddirection_20m:
             return getDeriverMap(variable: .wind_direction_20m)
         case .wind_direction_20m:
-            return .windDirection(u: Reader.variableFromString("wind_u_component_20m"), v: Reader.variableFromString("wind_v_component_20m"), trueNorth: trueNorth)
+            return .windDirection(u: Reader.variableFromString("wind_u_component_20m"), v: Reader.variableFromString("wind_v_component_20m"), windProjection: windProjection)
         case .wind_speed_30m:
             return .windSpeed(u: Reader.variableFromString("wind_u_component_30m"), v: Reader.variableFromString("wind_v_component_30m"))
         case .wind_direction_30m:
-            return .windDirection(u: Reader.variableFromString("wind_u_component_30m"), v: Reader.variableFromString("wind_v_component_30m"), trueNorth: trueNorth)
+            return .windDirection(u: Reader.variableFromString("wind_u_component_30m"), v: Reader.variableFromString("wind_v_component_30m"), windProjection: windProjection)
         case .windspeed_40m:
             return getDeriverMap(variable: .wind_speed_40m)
         case .wind_speed_40m:
@@ -1406,7 +1472,7 @@ struct VariableHourlyDeriver<Reader: GenericReaderProtocol>: GenericDeriverProto
         case .winddirection_40m:
             return getDeriverMap(variable: .wind_direction_40m)
         case .wind_direction_40m:
-            return .windDirection(u: Reader.variableFromString("wind_u_component_40m"), v: Reader.variableFromString("wind_v_component_40m"), trueNorth: trueNorth)
+            return .windDirection(u: Reader.variableFromString("wind_u_component_40m"), v: Reader.variableFromString("wind_v_component_40m"), windProjection: windProjection)
         case .windspeed_50m:
             return getDeriverMap(variable: .wind_speed_50m)
         case .wind_speed_50m:
@@ -1414,11 +1480,11 @@ struct VariableHourlyDeriver<Reader: GenericReaderProtocol>: GenericDeriverProto
         case .winddirection_50m:
             return getDeriverMap(variable: .wind_direction_50m)
         case .wind_direction_50m:
-            return .windDirection(u: Reader.variableFromString("wind_u_component_50m"), v: Reader.variableFromString("wind_v_component_50m"), trueNorth: trueNorth)
+            return .windDirection(u: Reader.variableFromString("wind_u_component_50m"), v: Reader.variableFromString("wind_v_component_50m"), windProjection: windProjection)
         case .wind_speed_70m:
             return .windSpeed(u: Reader.variableFromString("wind_u_component_70m"), v: Reader.variableFromString("wind_v_component_70m"))
         case .wind_direction_70m:
-            return .windDirection(u: Reader.variableFromString("wind_u_component_70m"), v: Reader.variableFromString("wind_v_component_70m"), trueNorth: trueNorth)
+            return .windDirection(u: Reader.variableFromString("wind_u_component_70m"), v: Reader.variableFromString("wind_v_component_70m"), windProjection: windProjection)
         case .windspeed_80m:
             return getDeriverMap(variable: .wind_speed_80m)
         case .wind_speed_80m:
@@ -1432,10 +1498,10 @@ struct VariableHourlyDeriver<Reader: GenericReaderProtocol>: GenericDeriverProto
             return getDeriverMap(variable: .wind_direction_80m)
         case .wind_direction_80m:
             return
-                .windDirection(u: Reader.variableFromString("wind_u_component_80m"), v: Reader.variableFromString("wind_v_component_80m"), trueNorth: trueNorth, swapUVComponents: compatibility.swapUVComponents) ??
+                .windDirection(u: Reader.variableFromString("wind_u_component_80m"), v: Reader.variableFromString("wind_v_component_80m"), windProjection: windProjection, swapUVComponents: compatibility.swapUVComponents) ??
                 .direct(Reader.variableFromString("wind_direction_75m")) ??
                 .direct(Reader.variableFromString("wind_direction_100m")) ??
-                .windDirection(u: Reader.variableFromString("wind_u_component_100m"), v: Reader.variableFromString("wind_v_component_100m"), trueNorth: trueNorth)
+                .windDirection(u: Reader.variableFromString("wind_u_component_100m"), v: Reader.variableFromString("wind_v_component_100m"), windProjection: windProjection)
         case .windspeed_100m:
             return getDeriverMap(variable: .wind_speed_100m)
         case .wind_speed_100m:
@@ -1447,9 +1513,9 @@ struct VariableHourlyDeriver<Reader: GenericReaderProtocol>: GenericDeriverProto
             return getDeriverMap(variable: .wind_direction_100m)
         case .wind_direction_100m:
             return
-                .windDirection(u: Reader.variableFromString("wind_u_component_100m"), v: Reader.variableFromString("wind_v_component_100m"), trueNorth: trueNorth) ??
-                .windDirection(u: Reader.variableFromString("wind_u_component_70m"), v: Reader.variableFromString("wind_v_component_70m"), trueNorth: trueNorth) ??
-                .windDirection(u: Reader.variableFromString("wind_u_component_120m"), v: Reader.variableFromString("wind_v_component_120m"), trueNorth: trueNorth)
+                .windDirection(u: Reader.variableFromString("wind_u_component_100m"), v: Reader.variableFromString("wind_v_component_100m"), windProjection: windProjection) ??
+                .windDirection(u: Reader.variableFromString("wind_u_component_70m"), v: Reader.variableFromString("wind_v_component_70m"), windProjection: windProjection) ??
+                .windDirection(u: Reader.variableFromString("wind_u_component_120m"), v: Reader.variableFromString("wind_v_component_120m"), windProjection: windProjection)
         case .windspeed_120m:
             return getDeriverMap(variable: .wind_speed_120m)
         case .wind_speed_120m:
@@ -1464,15 +1530,15 @@ struct VariableHourlyDeriver<Reader: GenericReaderProtocol>: GenericDeriverProto
             return getDeriverMap(variable: .wind_direction_120m)
         case .wind_direction_120m:
             return
-                .windDirection(u: Reader.variableFromString("wind_u_component_120m"), v: Reader.variableFromString("wind_v_component_120m"), trueNorth: trueNorth) ??
+                .windDirection(u: Reader.variableFromString("wind_u_component_120m"), v: Reader.variableFromString("wind_v_component_120m"), windProjection: windProjection) ??
                 .direct(Reader.variableFromString("wind_direction_125m")) ??
-                .windDirection(u: Reader.variableFromString("wind_u_component_150m"), v: Reader.variableFromString("wind_v_component_150m"), trueNorth: trueNorth) ??
+                .windDirection(u: Reader.variableFromString("wind_u_component_150m"), v: Reader.variableFromString("wind_v_component_150m"), windProjection: windProjection) ??
                 .direct(Reader.variableFromString("wind_direction_100m")) ??
-                .windDirection(u: Reader.variableFromString("wind_u_component_100m"), v: Reader.variableFromString("wind_v_component_100m"), trueNorth: trueNorth)
+                .windDirection(u: Reader.variableFromString("wind_u_component_100m"), v: Reader.variableFromString("wind_v_component_100m"), windProjection: windProjection)
         case .wind_speed_140m:
             return .windSpeed(u: Reader.variableFromString("wind_u_component_140m"), v: Reader.variableFromString("wind_v_component_140m"))
         case .wind_direction_140m:
-            return .windDirection(u: Reader.variableFromString("wind_u_component_140m"), v: Reader.variableFromString("wind_v_component_140m"), trueNorth: trueNorth)
+            return .windDirection(u: Reader.variableFromString("wind_u_component_140m"), v: Reader.variableFromString("wind_v_component_140m"), windProjection: windProjection)
         case .windspeed_150m:
             return getDeriverMap(variable: .wind_speed_150m)
         case .wind_speed_150m:
@@ -1480,11 +1546,11 @@ struct VariableHourlyDeriver<Reader: GenericReaderProtocol>: GenericDeriverProto
         case .winddirection_150m:
             return getDeriverMap(variable: .wind_direction_150m)
         case .wind_direction_150m:
-            return .windDirection(u: Reader.variableFromString("wind_u_component_150m"), v: Reader.variableFromString("wind_v_component_150m"), trueNorth: trueNorth)
+            return .windDirection(u: Reader.variableFromString("wind_u_component_150m"), v: Reader.variableFromString("wind_v_component_150m"), windProjection: windProjection)
         case .wind_speed_160m:
             return .windSpeed(u: Reader.variableFromString("wind_u_component_160m"), v: Reader.variableFromString("wind_v_component_160m"))
         case .wind_direction_160m:
-            return .windDirection(u: Reader.variableFromString("wind_u_component_160m"), v: Reader.variableFromString("wind_v_component_160m"), trueNorth: trueNorth)
+            return .windDirection(u: Reader.variableFromString("wind_u_component_160m"), v: Reader.variableFromString("wind_v_component_160m"), windProjection: windProjection)
         case .windspeed_180m:
             return getDeriverMap(variable: .wind_speed_180m)
         case .wind_speed_180m:
@@ -1499,10 +1565,10 @@ struct VariableHourlyDeriver<Reader: GenericReaderProtocol>: GenericDeriverProto
             return getDeriverMap(variable: .wind_direction_180m)
         case .wind_direction_180m:
             return
-                .windDirection(u: Reader.variableFromString("wind_u_component_180m"), v: Reader.variableFromString("wind_v_component_180m"), trueNorth: trueNorth) ??
+                .windDirection(u: Reader.variableFromString("wind_u_component_180m"), v: Reader.variableFromString("wind_v_component_180m"), windProjection: windProjection) ??
                 .direct(Reader.variableFromString("wind_direction_175m")) ??
                 .direct(Reader.variableFromString("wind_direction_200m")) ??
-                .windDirection(u: Reader.variableFromString("wind_u_component_200m"), v: Reader.variableFromString("wind_v_component_200m"), trueNorth: trueNorth) ??
+                .windDirection(u: Reader.variableFromString("wind_u_component_200m"), v: Reader.variableFromString("wind_v_component_200m"), windProjection: windProjection) ??
                 .direct(Reader.variableFromString("wind_direction_150m"))
         case .windspeed_200m:
             return getDeriverMap(variable: .wind_speed_200m)
@@ -1515,9 +1581,9 @@ struct VariableHourlyDeriver<Reader: GenericReaderProtocol>: GenericDeriverProto
             return getDeriverMap(variable: .wind_direction_200m)
         case .wind_direction_200m:
             return
-                .windDirection(u: Reader.variableFromString("wind_u_component_200m"), v: Reader.variableFromString("wind_v_component_200m"), trueNorth: trueNorth) ??
-                .windDirection(u: Reader.variableFromString("wind_u_component_170m"), v: Reader.variableFromString("wind_v_component_170m"), trueNorth: trueNorth) ??
-                .windDirection(u: Reader.variableFromString("wind_u_component_180m"), v: Reader.variableFromString("wind_v_component_180m"), trueNorth: trueNorth)
+                .windDirection(u: Reader.variableFromString("wind_u_component_200m"), v: Reader.variableFromString("wind_v_component_200m"), windProjection: windProjection) ??
+                .windDirection(u: Reader.variableFromString("wind_u_component_170m"), v: Reader.variableFromString("wind_v_component_170m"), windProjection: windProjection) ??
+                .windDirection(u: Reader.variableFromString("wind_u_component_180m"), v: Reader.variableFromString("wind_v_component_180m"), windProjection: windProjection)
         case .windgusts_10m:
             return getDeriverMap(variable: .wind_gusts_10m)
         case .wind_speed_10m_spread:
@@ -1623,12 +1689,14 @@ struct VariableHourlyDeriver<Reader: GenericReaderProtocol>: GenericDeriverProto
             else {
                 return nil
             }
-            return .four(.mapped(radiation), .raw(temp), .mapped(wind), .mapped(dew)) { swrad, temperature, windspeed, dewpoint, time in
-                let exrad = Zensun.extraTerrestrialRadiationBackwards(latitude: reader.modelLat, longitude: reader.modelLon, timerange: time.time)
-                let et0 = swrad.data.indices.map { i in
-                    return Meteorology.et0Evapotranspiration(temperature2mCelsius: temperature.data[i], windspeed10mMeterPerSecond: windspeed.data[i], dewpointCelsius: dewpoint.data[i], shortwaveRadiationWatts: swrad.data[i], elevation: reader.resolvedTargetElevation, extraTerrestrialRadiation: exrad[i], dtSeconds: time.dtSeconds)
+            return .located { reader in
+                .four(.mapped(radiation), .raw(temp), .mapped(wind), .mapped(dew)) { swrad, temperature, windspeed, dewpoint, time in
+                    let exrad = Zensun.extraTerrestrialRadiationBackwards(latitude: reader.modelLat, longitude: reader.modelLon, timerange: time.time)
+                    let et0 = swrad.data.indices.map { i in
+                        return Meteorology.et0Evapotranspiration(temperature2mCelsius: temperature.data[i], windspeed10mMeterPerSecond: windspeed.data[i], dewpointCelsius: dewpoint.data[i], shortwaveRadiationWatts: swrad.data[i], elevation: reader.resolvedTargetElevation, extraTerrestrialRadiation: exrad[i], dtSeconds: time.dtSeconds)
+                    }
+                    return DataAndUnit(et0, .millimetre)
                 }
-                return DataAndUnit(et0, .millimetre)
             }
         case .shortwave_radiation:
             // DWD ICON models store direct_radiation and diffuse_radiation
@@ -1663,9 +1731,11 @@ struct VariableHourlyDeriver<Reader: GenericReaderProtocol>: GenericDeriverProto
                     return DataAndUnit(zip(swrad.data, direct.data).map(Zensun.radiationResidual), swrad.unit)
                 }
             }
-            return .one(swrad) { swrad, time in
-                let diffuse = Zensun.calculateDiffuseRadiationBackwards(shortwaveRadiation: swrad.data, latitude: reader.modelLat, longitude: reader.modelLon, timerange: time.time)
-                return DataAndUnit(diffuse, swrad.unit)
+            return .located { reader in
+                .one(swrad) { swrad, time in
+                    let diffuse = Zensun.calculateDiffuseRadiationBackwards(shortwaveRadiation: swrad.data, latitude: reader.modelLat, longitude: reader.modelLon, timerange: time.time)
+                    return DataAndUnit(diffuse, swrad.unit)
+                }
             }
         case .direct_radiation:
             guard let swrad = shortwaveRadiationInput() else {
@@ -1676,18 +1746,22 @@ struct VariableHourlyDeriver<Reader: GenericReaderProtocol>: GenericDeriverProto
                     return DataAndUnit(zip(swrad.data, diffuse.data).map(Zensun.radiationResidual), swrad.unit)
                 }
             }
-            return .one(swrad) { swrad, time in
-                let diffuse = Zensun.calculateDiffuseRadiationBackwards(shortwaveRadiation: swrad.data, latitude: reader.modelLat, longitude: reader.modelLon, timerange: time.time)
-                let direct = zip(swrad.data, diffuse).map(Zensun.radiationResidual)
-                return DataAndUnit(direct, swrad.unit)
+            return .located { reader in
+                .one(swrad) { swrad, time in
+                    let diffuse = Zensun.calculateDiffuseRadiationBackwards(shortwaveRadiation: swrad.data, latitude: reader.modelLat, longitude: reader.modelLon, timerange: time.time)
+                    let direct = zip(swrad.data, diffuse).map(Zensun.radiationResidual)
+                    return DataAndUnit(direct, swrad.unit)
+                }
             }
         case .sunshine_duration:
             guard let directRadiation = getDeriverMap(variable: .direct_radiation) else {
                 return nil
             }
-            return .one(.mapped(directRadiation)) { dhi, time in
-                let sunshine = Zensun.calculateBackwardsSunshineDuration(directRadiation: dhi.data, latitude: reader.modelLat, longitude: reader.modelLon, timerange: time.time)
-                return DataAndUnit(sunshine, .seconds)
+            return .located { reader in
+                .one(.mapped(directRadiation)) { dhi, time in
+                    let sunshine = Zensun.calculateBackwardsSunshineDuration(directRadiation: dhi.data, latitude: reader.modelLat, longitude: reader.modelLon, timerange: time.time)
+                    return DataAndUnit(sunshine, .seconds)
+                }
             }
         case .surface_pressure:
             guard
@@ -1696,8 +1770,10 @@ struct VariableHourlyDeriver<Reader: GenericReaderProtocol>: GenericDeriverProto
             else {
                 return nil
             }
-            return .two(.raw(temperature), .raw(pressure)) { temperature, pressure, _ in
-                return DataAndUnit(Meteorology.surfacePressure(temperature: temperature.data, pressure: pressure.data, elevation: reader.targetElevation), pressure.unit)
+            return .located { reader in
+                .two(.raw(temperature), .raw(pressure)) { temperature, pressure, _ in
+                    return DataAndUnit(Meteorology.surfacePressure(temperature: temperature.data, pressure: pressure.data, elevation: reader.targetElevation), pressure.unit)
+                }
             }
         case .cloudcover:
             return getDeriverMap(variable: .cloud_cover)
@@ -1749,23 +1825,27 @@ struct VariableHourlyDeriver<Reader: GenericReaderProtocol>: GenericDeriverProto
             guard let directRadiation = getDeriverMap(variable: isSpread ? .direct_radiation_spread : .direct_radiation) else {
                 return nil
             }
-            return .one(.mapped(directRadiation)) { directHorizontal, time in
-                let dni = isSpread
-                    ? Zensun.calculateBackwardsDNISpread(directSpread: directHorizontal.data, latitude: reader.modelLat, longitude: reader.modelLon, timerange: time.time)
-                    : Zensun.calculateBackwardsDNI(directRadiation: directHorizontal.data, latitude: reader.modelLat, longitude: reader.modelLon, timerange: time.time)
-                return DataAndUnit(dni, .wattPerSquareMetre)
+            return .located { reader in
+                .one(.mapped(directRadiation)) { directHorizontal, time in
+                    let dni = isSpread
+                        ? Zensun.calculateBackwardsDNISpread(directSpread: directHorizontal.data, latitude: reader.modelLat, longitude: reader.modelLon, timerange: time.time)
+                        : Zensun.calculateBackwardsDNI(directRadiation: directHorizontal.data, latitude: reader.modelLat, longitude: reader.modelLon, timerange: time.time)
+                    return DataAndUnit(dni, .wattPerSquareMetre)
+                }
             }
         case .snowfall_water_equivalent:
             if let snowline = Reader.variableFromString("snowfall_height"),
                let precip = Reader.variableFromString("precipitation") {
-                return .two(.raw(snowline), .raw(precip)) { snowline, precip, _ in
-                    let snowWater = zip(snowline.data, precip.data).map {
-                        guard $0.isFinite, $1.isFinite else {
-                            return Float.nan
+                return .located { reader in
+                    .two(.raw(snowline), .raw(precip)) { snowline, precip, _ in
+                        let snowWater = zip(snowline.data, precip.data).map {
+                            guard $0.isFinite, $1.isFinite else {
+                                return Float.nan
+                            }
+                            return $0 < reader.targetElevation ? $1 : 0
                         }
-                        return $0 < reader.targetElevation ? $1 : 0
+                        return DataAndUnit(snowWater, precip.unit)
                     }
-                    return DataAndUnit(snowWater, precip.unit)
                 }
             }
             // If no snowfall water is available, use precipitation and temperature below 0°C
@@ -1840,9 +1920,11 @@ struct VariableHourlyDeriver<Reader: GenericReaderProtocol>: GenericDeriverProto
             guard let radiation = getDeriverMap(variable: input) else {
                 return nil
             }
-            return .one(.mapped(radiation), padding: .nextStep) { sw, time in
-                let instant = Zensun.calculateInstantRadiation(sw.data, latitude: reader.modelLat, longitude: reader.modelLon, timerange: time.time, output: .shortwave)
-                return DataAndUnit(instant, sw.unit)
+            return .located { reader in
+                .one(.mapped(radiation), padding: .nextStep) { sw, time in
+                    let instant = Zensun.calculateInstantRadiation(sw.data, latitude: reader.modelLat, longitude: reader.modelLon, timerange: time.time, output: .shortwave)
+                    return DataAndUnit(instant, sw.unit)
+                }
             }
         case .direct_normal_irradiance_instant, .direct_radiation_instant, .diffuse_radiation_instant:
             guard let direct = getDeriverMap(variable: .direct_radiation) else {
@@ -1856,15 +1938,19 @@ struct VariableHourlyDeriver<Reader: GenericReaderProtocol>: GenericDeriverProto
             }
             guard let shortwave = getDeriverMap(variable: .shortwave_radiation) else {
                 if case .diffuse = output { return nil }
-                return .one(.mapped(direct), padding: .nextStep) { direct, time in
-                    let data = Zensun.calculateInstantRadiation(direct.data, latitude: reader.modelLat, longitude: reader.modelLon, timerange: time.time, output: output)
-                    return DataAndUnit(data, direct.unit)
+                return .located { reader in
+                    .one(.mapped(direct), padding: .nextStep) { direct, time in
+                        let data = Zensun.calculateInstantRadiation(direct.data, latitude: reader.modelLat, longitude: reader.modelLon, timerange: time.time, output: output)
+                        return DataAndUnit(data, direct.unit)
+                    }
                 }
             }
-            return .two(.mapped(shortwave), .mapped(direct), padding: .nextStep) { total, direct, time in
-                let data = Zensun.calculateInstantRadiation(direct.data, component: .shortwave(total.data), latitude: reader.modelLat, longitude: reader.modelLon, timerange: time.time, output: output)
-                if case .diffuse = output { return DataAndUnit(data, total.unit) }
-                return DataAndUnit(data, direct.unit)
+            return .located { reader in
+                .two(.mapped(shortwave), .mapped(direct), padding: .nextStep) { total, direct, time in
+                    let data = Zensun.calculateInstantRadiation(direct.data, component: .shortwave(total.data), latitude: reader.modelLat, longitude: reader.modelLon, timerange: time.time, output: output)
+                    if case .diffuse = output { return DataAndUnit(data, total.unit) }
+                    return DataAndUnit(data, direct.unit)
+                }
             }
         case .wet_bulb_temperature_2m:
             guard
@@ -1898,9 +1984,13 @@ struct VariableHourlyDeriver<Reader: GenericReaderProtocol>: GenericDeriverProto
             else {
                 return nil
             }
-            return .two(.mapped(direct), .mapped(shortwave), padding: instant ? .nextStep : .none) { direct, shortwave, time in
-                let gti = Zensun.calculateTiltedIrradiance(directRadiation: direct.data, shortwaveRadiation: shortwave.data, tilt: options.tilt, azimuth: options.azimuth, latitude: reader.modelLat, longitude: reader.modelLon, timerange: time.time, convertBackwardsToInstant: instant)
-                return DataAndUnit(gti, .wattPerSquareMetre)
+            let tilt = options.tilt
+            let azimuth = options.azimuth
+            return .located { reader in
+                .two(.mapped(direct), .mapped(shortwave), padding: instant ? .nextStep : .none) { direct, shortwave, time in
+                    let gti = Zensun.calculateTiltedIrradiance(directRadiation: direct.data, shortwaveRadiation: shortwave.data, tilt: tilt, azimuth: azimuth, latitude: reader.modelLat, longitude: reader.modelLon, timerange: time.time, convertBackwardsToInstant: instant)
+                    return DataAndUnit(gti, .wattPerSquareMetre)
+                }
             }
         case .surface_temperature:
             return getDeriverMap(variable: .soil_temperature_0cm)

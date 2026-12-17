@@ -43,6 +43,9 @@ indirect enum DerivedMapping<Variable>: GenericVariableMixable {
     case four(RawOrMapped, RawOrMapped, RawOrMapped, RawOrMapped, (DataAndUnit, DataAndUnit, DataAndUnit, DataAndUnit, TimerangeDtAndSettings) -> (DataAndUnit))
     
     case weatherCode(cloudcover: RawOrMapped, precipitation: Variable, convectivePrecipitation: RawOrMapped?, snowfallCentimeters: RawOrMapped, gusts: Variable?, cape: Variable?, liftedIndex: Variable?, convectiveInhibition: Variable?, boundaryLayerHeight: Variable?, visibilityMeters: Variable?, categoricalFreezingRain: Variable?)
+    /// Defer location-dependent reader geometry (`modelLat`, `modelLon`, `targetElevation`) to evaluation time
+    /// so derivation graphs can be compiled once per source plan and reused across all locations of a request.
+    case located((any GenericReaderBaseProtocol) -> DerivedMapping)
     
     init?(rawValue: String) {
         fatalError("DerivedMapping must not be used via string initializer")
@@ -105,20 +108,34 @@ indirect enum DerivedMapping<Variable>: GenericVariableMixable {
         })
     }
     
-    /// Optionally rotate grid-relative wind direction to true north using an angle in degrees.
+    /// Optionally rotate grid-relative wind direction to true north using an angle in degrees,
+    /// or resolve true north per location from a Lambert conformal conic projection.
     /// Swap legacy storage labels before calculating direction when `swapUVComponents` is set.
-    static func windDirection(u: Variable?, v: Variable?, trueNorth: Float? = nil, swapUVComponents: Bool = false) -> Self? {
+    static func windDirection(u: Variable?, v: Variable?, trueNorth: Float? = nil, windProjection: LambertConformalConicProjection? = nil, swapUVComponents: Bool = false) -> Self? {
         guard let u, let v else {
             return nil
         }
-        return windDirection(u: RawOrMapped.raw(u), v: RawOrMapped.raw(v), trueNorth: trueNorth, swapUVComponents: swapUVComponents)
+        return windDirection(u: RawOrMapped.raw(u), v: RawOrMapped.raw(v), trueNorth: trueNorth, windProjection: windProjection, swapUVComponents: swapUVComponents)
     }
 
-    static func windDirection(u: RawOrMapped?, v: RawOrMapped?, trueNorth: Float? = nil, swapUVComponents: Bool = false) -> Self? {
+    static func windDirection(u: RawOrMapped?, v: RawOrMapped?, trueNorth: Float? = nil, windProjection: LambertConformalConicProjection? = nil, swapUVComponents: Bool = false) -> Self? {
         guard let u, let v else {
             return nil
         }
-        return .two(swapUVComponents ? v : u, swapUVComponents ? u : v, {u, v, _ in
+        let first = swapUVComponents ? v : u
+        let second = swapUVComponents ? u : v
+        if let windProjection {
+            return .located { reader in
+                let localTrueNorth = -windProjection.n * (reader.modelLon - windProjection.λ0_dec)
+                return .two(first, second) { u, v, _ in
+                    let direction = Meteorology.windirectionFast(u: u.data, v: v.data).map {
+                        ($0 - localTrueNorth + 360).truncatingRemainder(dividingBy: 360)
+                    }
+                    return DataAndUnit(direction, .degreeDirection)
+                }
+            }
+        }
+        return .two(first, second, {u, v, _ in
             var direction = Meteorology.windirectionFast(u: u.data, v: v.data)
             if let trueNorth {
                 // Correct for true north in HRRR and NAM
@@ -345,6 +362,8 @@ extension GenericDeriverProtocol {
                 modelDtSeconds: time.dtSeconds,
                 latitude: reader.modelLat), .wmoCode
             )
+        case .located(let make):
+            return try await get(variable: make(reader), time: time)
         }
     }
     
@@ -411,6 +430,8 @@ extension GenericDeriverProtocol {
             try await prefetchData(variable: boundaryLayerHeight, time: time)
             try await prefetchData(variable: visibilityMeters, time: time)
             try await prefetchData(variable: categoricalFreezingRain, time: time)
+        case .located(let make):
+            try await prefetchData(variable: make(reader), time: time)
         }
     }
 }
@@ -575,6 +596,8 @@ extension GenericDeriverOptionalProtocol {
                 modelDtSeconds: time.dtSeconds,
                 latitude: reader.modelLat), .wmoCode
             )
+        case .located(let make):
+            return try await get(variable: make(reader), time: time)
         }
     }
     
@@ -648,6 +671,8 @@ extension GenericDeriverOptionalProtocol {
             let _ = try await prefetchData(variable: visibilityMeters, time: time)
             let _ = try await prefetchData(variable: categoricalFreezingRain, time: time)
             return a && b && c
+        case .located(let make):
+            return try await prefetchData(variable: make(reader), time: time)
         }
     }
 }
