@@ -60,7 +60,7 @@ import OmTime
         #expect(try await cached.getSeriesDirectory(domain: .dwd_icon, variable: "temperature_2m", ensembleMember: 0, previousDay: 1)?.chunkRange == 4..<5)
 
         // The background task drops expired lookups
-        cached.removeExpiredLocalSeries(now: .max)
+        await cached.removeExpiredLocalSeries(now: .max)
         #expect(try await cached.getSeriesDirectory(domain: .dwd_icon, variable: "temperature_2m", ensembleMember: 0, previousDay: 0) == nil)
     }
 

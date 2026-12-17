@@ -29,7 +29,7 @@ final class OmFileSystemManager: Sendable {
 
     /// Recent local series directory lookups, including missing ones. Only used without a remote file system.
     /// Parallel requests otherwise queue on the shared root and domain directory actors for every read.
-    private let localSeriesCache = Mutex<[LocalSeriesKey: LocalSeriesEntry]>([:])
+    private let localSeriesCache = LocalSeriesCache()
 
     /// How long a local series lookup is reused. Directories are only revalidated every 5 to 10 seconds anyway.
     private let localSeriesCacheNanoseconds: UInt64
@@ -119,7 +119,7 @@ final class OmFileSystemManager: Sendable {
         let logger = Logger(label: "OmFileSystemManager backgroundTaskLocal")
         let start = DispatchTime.now()
         await localFileSystem.updateRecursivelyIfRequired(now: .now())
-        removeExpiredLocalSeries(now: DispatchTime.now().uptimeNanoseconds)
+        await removeExpiredLocalSeries(now: DispatchTime.now().uptimeNanoseconds)
         let duration = start.timeElapsedSeconds()
         if duration > 5 {
             logger.warning("Local file system background update took \(duration.asSecondsPrettyPrint)")
@@ -137,26 +137,39 @@ extension OmFileSystemManager {
         // Local only: reuse a lookup of the last second. The lock is never held while resolving.
         let key = LocalSeriesKey(domain: domain, variable: variable, ensembleMember: ensembleMember, previousDay: previousDay)
         let now = DispatchTime.now().uptimeNanoseconds
-        if let entry = localSeriesCache.withLock({ $0[key] }), now < entry.validUntil {
+        if let entry = await localSeriesCache.get(key), now < entry.validUntil {
             return entry.local.map { SeriesDirectory(local: $0, remote: nil) }
         }
         let name = Self.seriesDirectoryName(variable: variable, ensembleMember: ensembleMember, previousDay: previousDay)
         let local = await getLocalSeries(domain: domain, name: name)
         let entry = LocalSeriesEntry(local: local, validUntil: now + localSeriesCacheNanoseconds)
-        localSeriesCache.withLock {
-            if $0.count >= Self.localSeriesCacheMaxEntries && $0[key] == nil {
-                $0.removeAll(keepingCapacity: true)
-            }
-            $0[key] = entry
-        }
+        await localSeriesCache.set(key, entry, maxEntries: Self.localSeriesCacheMaxEntries)
         return local.map { SeriesDirectory(local: $0, remote: nil) }
     }
 
     /// Drop expired local series lookups, so they do not keep replaced directories open.
-    func removeExpiredLocalSeries(now: UInt64) {
-        localSeriesCache.withLock { cache in
-            guard !cache.isEmpty else { return }
-            cache = cache.filter { now < $0.value.validUntil }
+    func removeExpiredLocalSeries(now: UInt64) async {
+        await localSeriesCache.removeExpired(now: now)
+    }
+
+    /// Recent local series lookups behind an actor instead of a lock
+    actor LocalSeriesCache {
+        private var entries = [LocalSeriesKey: LocalSeriesEntry]()
+
+        func get(_ key: LocalSeriesKey) -> LocalSeriesEntry? {
+            return entries[key]
+        }
+
+        func set(_ key: LocalSeriesKey, _ entry: LocalSeriesEntry, maxEntries: Int) {
+            if entries.count >= maxEntries && entries[key] == nil {
+                entries.removeAll(keepingCapacity: true)
+            }
+            entries[key] = entry
+        }
+
+        func removeExpired(now: UInt64) {
+            guard !entries.isEmpty else { return }
+            entries = entries.filter { now < $0.value.validUntil }
         }
     }
 
