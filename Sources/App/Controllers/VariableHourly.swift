@@ -632,7 +632,7 @@ extension GenericDomain {
         return MultiDomains.PreparedSource { selection, elevation in
             let reader: GenericReader<Self, Variable>?
             if case .outputGridCell(let latitude, let longitude, let outputGrid?) = selection, outputGrid.domain == domainRegistry {
-                reader = try await GenericReader(prepared: prepared, position: outputGrid.gridpoint, modelCoordinates: (latitude, longitude))
+                reader = try await GenericReader(prepared: prepared, position: outputGrid.gridpoint, modelCoordinates: (latitude, longitude), elevation: elevation)
             } else {
                 reader = try await selection.makeReader(prepared: prepared, elevation: elevation)
             }
@@ -669,12 +669,6 @@ extension GenericDomain {
             return (nil, nil, nil, nil)
         }
         return (hourly, hourly.makeDailyAggregator(), nil, nil)
-    }
-
-    /// Construct a cached hourly deriver at a known grid position.
-    func makeDerivedHourly<Variable: GenericVariable>(variableType: Variable.Type, position: Int, modelCoordinates: (latitude: Float, longitude: Float)? = nil, options: GenericReaderOptions) async throws -> some GenericReaderOptionalProtocol<ForecastVariable> {
-        let reader = try await GenericReader<Self, Variable>(domain: self, position: position, modelCoordinates: modelCoordinates, options: options)
-        return VariableHourlyDeriver(reader: GenericReaderCached(reader: reader), options: options, domainRegistry: domainRegistry)
     }
 }
 

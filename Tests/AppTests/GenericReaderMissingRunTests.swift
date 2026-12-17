@@ -223,7 +223,7 @@ import Vapor
             runChecks: checks
         )
         let mapping = MultiDomains.DomainReaderMapping.single(domain, GemVariable.self)
-        let prepared = try await MultiDomains.PreparedReaderMapping(mapping: mapping, options: options(run: run))
+        let prepared = MultiDomains.PreparedReaderMapping(mapping: mapping, options: try options(run: run))
         for lon: Float in [-75, -74, -73] {
             let result = try await prepared.getReaders(lat: 45, lon: lon, elevation: .nan, mode: .nearest)
             #expect(result?.hourly?.modelLon == lon)
@@ -235,13 +235,31 @@ import Vapor
         let west = RunFixtureDomain(grid: RegularGrid(nx: 1, ny: 1, latMin: 45, lonMin: -75, dx: 1, dy: 1), availability: .available(run.toTimestamp()))
         let east = RunFixtureDomain(domainRegistry: .cmc_gem_rdps_10km, grid: RegularGrid(nx: 1, ny: 1, latMin: 45, lonMin: -70, dx: 1, dy: 1), availability: .available(run.toTimestamp()))
         let mapping = MultiDomains.DomainReaderMapping(primary: [.domain(west, GemVariable.self), .domain(east, GemVariable.self)], requirePrimaryCoverage: true)
-        let prepared = try await MultiDomains.PreparedReaderMapping(mapping: mapping, options: options(run: run))
+        let prepared = MultiDomains.PreparedReaderMapping(mapping: mapping, options: try options(run: run))
         let westResult = try await prepared.getReaders(lat: 45, lon: -75, elevation: .nan, mode: .nearest)
         let eastResult = try await prepared.getReaders(lat: 45, lon: -70, elevation: .nan, mode: .nearest)
         let outside = try await prepared.getReaders(lat: 0, lon: 0, elevation: .nan, mode: .nearest)
         #expect(westResult?.hourly?.modelLon == -75)
         #expect(eastResult?.hourly?.modelLon == -70)
         #expect(outside == nil)
+    }
+
+    @Test func preparedBoundingBoxValidatesRunOnceAtFirstCell() async throws {
+        let checks = RunCheckCounter()
+        let domain = RunFixtureDomain(
+            grid: RegularGrid(nx: 3, ny: 1, latMin: 45, lonMin: -75, dx: 1, dy: 1),
+            availability: .available(run.toTimestamp()),
+            runChecks: checks
+        )
+        let mapping = MultiDomains.DomainReaderMapping(primary: [.domain(domain, GemVariable.self)], gridForBoundingBoxRequests: domain)
+        let prepared = MultiDomains.PreparedReaderMapping(mapping: mapping, options: try options(run: run))
+        // An empty box never reaches a cell, so nothing is validated
+        #expect(checks.count.load(ordering: .relaxed) == 0)
+        for gridpoint in 0..<3 {
+            let result = try await prepared.getReaders(gridpoint: gridpoint)
+            #expect(result.hourly?.modelLon == Float(-75 + gridpoint))
+        }
+        #expect(checks.count.load(ordering: .relaxed) == 1)
     }
 
     private func grid(coversLocation: Bool) -> RegularGrid {

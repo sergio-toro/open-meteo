@@ -1,11 +1,12 @@
-import Foundation
 import OmFileFormat
 
 /// The part of a reader that does not depend on the location: the validated run, the static files and the series
 /// directory of each variable. A request with many locations prepares each domain once and binds one
 /// `GenericReader` per location to it, so these are resolved once per request instead of once per location and read.
 ///
-/// Lives for one request and is used by one task at a time, like `GenericReaderCached`.
+/// Lives for one request. Readers of all locations share it, but a request constructs and reads its locations
+/// sequentially, so it is used by one task at a time and needs no synchronisation.
+/// Series directories are a snapshot for the request, as each read previously took one for its duration.
 final class PreparedDomain<Domain: GenericDomain, Variable: GenericVariable> {
     private struct SeriesKey: Hashable {
         let variable: Variable
