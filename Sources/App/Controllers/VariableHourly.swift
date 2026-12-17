@@ -626,6 +626,24 @@ extension GenericDomain {
         }
     }
 
+    /// Prepare the domain once for all locations of a request. Throws `modelRunUnavailable` if the run does not exist.
+    func prepareDerivedHourly<Variable: GenericVariable>(variableType: Variable.Type, options: GenericReaderOptions) async throws -> MultiDomains.PreparedSource {
+        let prepared = try await PreparedDomain<Self, Variable>(domain: self, options: options)
+        return MultiDomains.PreparedSource { selection, elevation in
+            let reader: GenericReader<Self, Variable>?
+            if case .outputGridCell(let latitude, let longitude, let outputGrid?) = selection, outputGrid.domain == domainRegistry {
+                reader = try await GenericReader(prepared: prepared, position: outputGrid.gridpoint, modelCoordinates: (latitude, longitude))
+            } else {
+                reader = try await selection.makeReader(prepared: prepared, elevation: elevation)
+            }
+            guard let reader else {
+                return nil
+            }
+            let derived = VariableHourlyDeriver(reader: GenericReaderCached(reader: reader), options: options, domainRegistry: domainRegistry)
+            return (derived, derived.resolvedTargetElevation)
+        }
+    }
+
     func makeWeeklyDeriverCached<Variable: GenericVariable>(variableType: Variable.Type, lat: Float, lon: Float, elevation: Float, mode: GridSelectionMode, options: GenericReaderOptions) async throws -> SeasonalForecastDeriverWeekly<GenericReaderCached<Self, Variable>>? {
         guard let reader = try await GenericReader<Self, Variable>(domain: self, lat: lat, lon: lon, elevation: elevation, mode: mode, options: options) else {
             return nil

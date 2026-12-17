@@ -204,7 +204,7 @@ import Vapor
             #expect(remapped.targetElevation == 500)
             #expect(remapped.modelLat == expected.latitude)
             #expect(remapped.modelLon == expected.longitude)
-            let rawGroup = try #require(await group.makeReader(selection: .outputGridCell(latitude: expected.latitude, longitude: expected.longitude), elevation: .nan, options: options()))
+            let rawGroup = try #require(await group.prepare(options: options()).makeReader(.outputGridCell(latitude: expected.latitude, longitude: expected.longitude), .nan))
             #expect(rawGroup.reader.modelLat == expected.latitude)
             #expect(rawGroup.reader.modelLon == expected.longitude)
             #expect(hourly.modelLat == expected.latitude)

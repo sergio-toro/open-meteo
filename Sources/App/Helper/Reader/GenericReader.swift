@@ -119,8 +119,8 @@ enum ReaderStaticVariable {
  Corrects elevation
  */
 struct GenericReader<Domain: GenericDomain, Variable: GenericVariable>: GenericReaderProtocol {
-    /// Reference to the domain object
-    let domain: Domain
+    /// Run, static files and series directories of the domain, shared with the readers of other locations
+    let prepared: PreparedDomain<Domain, Variable>
 
     /// Grid index in data files
     let position: Int
@@ -137,61 +137,64 @@ struct GenericReader<Domain: GenericDomain, Variable: GenericVariable>: GenericR
     /// Longitude of the output cell, or the grid point when not remapped.
     let modelLon: Float
 
-    /// If set, use new data files
-    let omFileSplitter: OmFileSplitter
-    
-    /// Selected and validated at initialization; shared by every read from this reader.
-    let run: IsoDateTime?
+    /// Reference to the domain object
+    var domain: Domain {
+        return prepared.domain
+    }
+
+    /// Requested run, validated when the domain was prepared
+    var run: IsoDateTime? {
+        return prepared.run
+    }
 
     var modelDtSeconds: Int {
         return domain.dtSeconds
     }
 
     /// Initialise reader to read a single grid-point
-    // TODO: Use decoded cached elevations for icon native domains in both initializers 
-    // and getStatic(.elevation) to avoid redundant filesystem-cache access and OM reads.
     public init(domain: Domain, position: Int, modelCoordinates: (latitude: Float, longitude: Float)? = nil, elevation: Float = .nan, options: GenericReaderOptions) async throws {
-        try await options.validateRun(domain: domain)
-        self.domain = domain
+        try await self.init(prepared: PreparedDomain(domain: domain, options: options), position: position, modelCoordinates: modelCoordinates, elevation: elevation)
+    }
+
+    // TODO: Use decoded cached elevations for icon native domains in both initializers
+    // and getStatic(.elevation) to avoid redundant OM reads.
+    init(prepared: PreparedDomain<Domain, Variable>, position: Int, modelCoordinates: (latitude: Float, longitude: Float)? = nil, elevation: Float = .nan) async throws {
+        self.prepared = prepared
         self.position = position
-        if let elevationFile = await domain.getStaticFile(type: .elevation) {
-            self.modelElevation = try await domain.grid.readElevation(gridpoint: position, elevationFile: elevationFile)
+        if let elevationFile = prepared.elevationFile {
+            self.modelElevation = try await prepared.domain.grid.readElevation(gridpoint: position, elevationFile: elevationFile)
         } else {
             self.modelElevation = .noData
         }
         // Mixed sources share a target elevation; standalone grid-point reads use model terrain.
         self.targetElevation = elevation.isNaN ? self.modelElevation.numeric : elevation
-        let coords = modelCoordinates ?? domain.grid.getCoordinates(gridpoint: position)
+        let coords = modelCoordinates ?? prepared.domain.grid.getCoordinates(gridpoint: position)
         self.modelLat = coords.latitude
         self.modelLon = coords.longitude
-        self.omFileSplitter = OmFileSplitter(domain)
-        self.run = options.run
     }
 
     /// Return nil outside the grid. A missing requested run throws during initialization.
     public init?(domain: Domain, lat: Float, lon: Float, elevation: Float, mode: GridSelectionMode, options: GenericReaderOptions) async throws {
-        try await options.validateRun(domain: domain)
-        // check if coordinates are in domain, otherwise return nil
-        let elevationFile = await domain.getStaticFile(type: .elevation)
-        guard let gridpoint = try await domain.grid.findPoint(lat: lat, lon: lon, elevation: elevation, elevationFile: elevationFile, mode: mode) else {
+        try await self.init(prepared: PreparedDomain(domain: domain, options: options), lat: lat, lon: lon, elevation: elevation, mode: mode)
+    }
+
+    /// Return nil outside the grid.
+    init?(prepared: PreparedDomain<Domain, Variable>, lat: Float, lon: Float, elevation: Float, mode: GridSelectionMode) async throws {
+        guard let gridpoint = try await prepared.domain.grid.findPoint(lat: lat, lon: lon, elevation: elevation, elevationFile: prepared.elevationFile, mode: mode) else {
             return nil
         }
-        self.domain = domain
+        self.prepared = prepared
         self.position = gridpoint.gridpoint
         self.modelElevation = gridpoint.gridElevation
         self.targetElevation = elevation.isNaN ? gridpoint.gridElevation.numeric : elevation
-        self.run = options.run
-
-        omFileSplitter = OmFileSplitter(domain)
-
-        (modelLat, modelLon) = domain.grid.getCoordinates(gridpoint: gridpoint.gridpoint)
+        (modelLat, modelLon) = prepared.domain.grid.getCoordinates(gridpoint: gridpoint.gridpoint)
     }
 
     /// Prefetch data asynchronously. At the time `read` is called, it might already by in the kernel page cache.
     func prefetchData(variable: Variable, time: TimerangeDtAndSettings) async throws {
         guard variable.supportsTimeRange(time.time) else { return }
         if time.dtSeconds == domain.dtSeconds {
-            try await omFileSplitter.willNeed(variable: variable.omFileName.file, location: position..<position + 1, level: time.ensembleMemberLevel, time: time, run: run)
+            try await prepared.willNeed(variable: variable, location: position..<position + 1, level: time.ensembleMemberLevel, time: time)
             return
         }
 
@@ -200,12 +203,12 @@ struct GenericReader<Domain: GenericDomain, Variable: GenericVariable>: GenericR
             time.time.forAggregationTo(modelDt: domain.dtSeconds, interpolation: interpolationType) :
             time.time.forInterpolationTo(modelDt: domain.dtSeconds, interpolation: interpolationType)
 
-        try await omFileSplitter.willNeed(variable: variable.omFileName.file, location: position..<position + 1, level: time.ensembleMemberLevel, time: time.with(time: timeRead), run: run)
+        try await prepared.willNeed(variable: variable, location: position..<position + 1, level: time.ensembleMemberLevel, time: time.with(time: timeRead))
     }
 
     /// Read
     private func readRaw(variable: Variable, time: TimerangeDtAndSettings) async throws -> [Float] {
-        return try await omFileSplitter.read(variable: variable, location: position..<position + 1, level: time.ensembleMemberLevel, time: time, run: run)
+        return try await prepared.read(variable: variable, location: position..<position + 1, level: time.ensembleMemberLevel, time: time)
     }
     
     /// Scale and apply elevation correction. Must be done after temporal interpolation to preserve scaling
@@ -254,7 +257,7 @@ struct GenericReader<Domain: GenericDomain, Variable: GenericVariable>: GenericR
     }
 
     func getStatic(type: ReaderStaticVariable) async throws -> Float? {
-        guard let file = await domain.getStaticFile(type: type) else {
+        guard let file = await prepared.getStaticFile(type: type) else {
             return nil
         }
         return try await domain.grid.readFromStaticFile(gridpoint: position, file: file)

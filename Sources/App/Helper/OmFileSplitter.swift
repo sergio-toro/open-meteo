@@ -76,14 +76,10 @@ struct OmFileSplitter {
 
     /// Prefetch all required data into memory
     func willNeed(variable: String, location: Range<Int>, level: Int, time: TimerangeDtAndSettings, run: IsoDateTime? = nil) async throws {
-        // TODO: maybe we can keep the file handles better in scope
-        let indexTime = time.time.toIndexTime()
-        let nTime = indexTime.count
-        /// If yearly files are present, the start parameter is moved to read fewer files later
-        var start = indexTime.lowerBound
-        
         /// Read individual runs from dedicated database
         if let run {
+            let indexTime = time.time.toIndexTime()
+            let nTime = indexTime.count
             let file = OmFileType.run(domain: domain, variable: variable, run: run)
             try await OmFileSystemManager.instance.with(file: file) { omFile in
                 guard let timestamps = omFile.timestamps else {
@@ -103,11 +99,19 @@ struct OmFileSplitter {
             }
             return
         }
+        let directory = try await OmFileSystemManager.instance.getSeriesDirectory(domain: domain, variable: variable, ensembleMember: time.ensembleMember, previousDay: time.previousDay)
+        try await willNeed(directory: directory, location: location, level: level, time: time)
+    }
 
-
-        guard let directory = try await OmFileSystemManager.instance.getSeriesDirectory(domain: domain, variable: variable, ensembleMember: time.ensembleMember, previousDay: time.previousDay) else {
+    /// Prefetch from a series directory resolved by the caller. `nil` means the series is not stored.
+    func willNeed(directory: OmFileSystemManager.SeriesDirectory?, location: Range<Int>, level: Int, time: TimerangeDtAndSettings) async throws {
+        guard let directory else {
             return
         }
+        let indexTime = time.time.toIndexTime()
+        let nTime = indexTime.count
+        /// If yearly files are present, the start parameter is moved to read fewer files later
+        var start = indexTime.lowerBound
 
         if let masterTimeRange {
             let fileTime = TimerangeDt(range: masterTimeRange, dtSeconds: time.dtSeconds).toIndexTime()
@@ -177,16 +181,12 @@ struct OmFileSplitter {
     }
 
     func read<Variable: GenericVariable>(variable: Variable, location: Range<Int>, level: Int, time: TimerangeDtAndSettings, run: IsoDateTime? = nil) async throws -> [Float] {
-        let indexTime = time.time.toIndexTime()
-        let nTime = indexTime.count
-        var start = indexTime.lowerBound
-        OmMetrics.memoryReadAllocated.wrappingAdd(nTime * location.count * MemoryLayout<Float>.stride, ordering: .relaxed)
-        
-        /// If yearly files are present, the start parameter is moved to read fewer files later
-        var out = [Float](repeating: .nan, count: nTime * location.count)
-        
         /// Read individual runs from dedicated database
         if let run {
+            let indexTime = time.time.toIndexTime()
+            let nTime = indexTime.count
+            OmMetrics.memoryReadAllocated.wrappingAdd(nTime * location.count * MemoryLayout<Float>.stride, ordering: .relaxed)
+            var out = [Float](repeating: .nan, count: nTime * location.count)
             let file = OmFileType.run(domain: domain, variable: variable.omFileName.file, run: run)
             try await OmFileSystemManager.instance.with(file: file) { omFile in
                 guard let timestamps = omFile.timestamps else {
@@ -235,8 +235,20 @@ struct OmFileSplitter {
             }
             return out
         }
+        let directory = try await OmFileSystemManager.instance.getSeriesDirectory(domain: domain, variable: variable.omFileName.file, ensembleMember: time.ensembleMember, previousDay: time.previousDay)
+        return try await read(directory: directory, location: location, level: level, time: time)
+    }
 
-        guard let directory = try await OmFileSystemManager.instance.getSeriesDirectory(domain: domain, variable: variable.omFileName.file, ensembleMember: time.ensembleMember, previousDay: time.previousDay) else {
+    /// Read from a series directory resolved by the caller. `nil` means the series is not stored and gives NaNs.
+    func read(directory: OmFileSystemManager.SeriesDirectory?, location: Range<Int>, level: Int, time: TimerangeDtAndSettings) async throws -> [Float] {
+        let indexTime = time.time.toIndexTime()
+        let nTime = indexTime.count
+        var start = indexTime.lowerBound
+        OmMetrics.memoryReadAllocated.wrappingAdd(nTime * location.count * MemoryLayout<Float>.stride, ordering: .relaxed)
+        
+        /// If yearly files are present, the start parameter is moved to read fewer files later
+        var out = [Float](repeating: .nan, count: nTime * location.count)
+        guard let directory else {
             return out
         }
 

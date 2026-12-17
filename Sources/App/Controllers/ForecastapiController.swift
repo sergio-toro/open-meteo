@@ -325,6 +325,8 @@ struct WeatherApiController {
                 }
                 OmMetrics.recordModelRequest(models: domains, locationCount: coordinates.count)
                 let isSingleLocation = coordinates.count == 1
+                /// Readers of models with a `DomainReaderMapping`, prepared at the first location and bound at every location
+                var preparedReaders = [MultiDomains: MultiDomains.PreparedReaderMapping?]()
                 locations = try await coordinates.asyncMap { prepared in
                     let coordinates = prepared.coordinate
                     let timezone = prepared.timezone
@@ -336,7 +338,16 @@ struct WeatherApiController {
                         let run = (domain.useLatestRun && run == nil) ? try await domain.getDomainAndVariable()?.gridForBoundingBoxRequests?.getLatestFullRun()?.toIsoDateTime() : run
                         var options = options
                         options.run = run
-                        guard let r = try await domain.getReaders(lat: coordinates.latitude, lon: coordinates.longitude, elevation: coordinates.elevation, mode: cellSelection, options: options, biasCorrection: biasCorrection, include15Min: include15Min) else {
+                        if preparedReaders[domain] == nil {
+                            preparedReaders[domain] = .some(try await domain.prepareReaders(options: options, include15Min: include15Min))
+                        }
+                        let result: MultiDomains.ForecastReaderResult?
+                        if let mapping = preparedReaders[domain] ?? nil {
+                            result = try await mapping.getReaders(lat: coordinates.latitude, lon: coordinates.longitude, elevation: coordinates.elevation, mode: cellSelection)
+                        } else {
+                            result = try await domain.getReaders(lat: coordinates.latitude, lon: coordinates.longitude, elevation: coordinates.elevation, mode: cellSelection, options: options, biasCorrection: biasCorrection, include15Min: include15Min)
+                        }
+                        guard let r = result else {
                             return nil
                         }
                         if isSingleLocation && domains.count == 1 && r.hourly == nil && r.daily == nil && r.weekly == nil && r.monthly == nil {
@@ -353,8 +364,7 @@ struct WeatherApiController {
             case .boundingBox(let bbox, dates: let dates, timezone: let timezone):
                 var countedModels = Set<MultiDomains>()
                 locations = try await domains.asyncFlatMap({ domain in
-                    let mapping = try await domain.getDomainAndVariable()
-                    guard let grid = mapping?.gridForBoundingBoxRequests?.grid else {
+                    guard let mapping = try await domain.getDomainAndVariable(), let grid = mapping.gridForBoundingBoxRequests?.grid else {
                         throw ForecastApiError.generic(message: "Bounding box calls not supported for domain \(domain)")
                     }
                     guard let numberOfGridCells = grid.estimatedNumberOfGridCells(boundingBox: bbox) else {
@@ -372,9 +382,19 @@ struct WeatherApiController {
                         OmMetrics.recordModelRequest(models: [domain], locationCount: locationCount)
                     }
                     /// Some domains like `ecmwf_ifs_europe_ensemble` only write data to `data_run`. Resolve the latest run
-                    let run = (domain.useLatestRun && run == nil) ? try await mapping?.gridForBoundingBoxRequests?.getLatestFullRun()?.toIsoDateTime() : run
+                    let run = (domain.useLatestRun && run == nil) ? try await mapping.gridForBoundingBoxRequests?.getLatestFullRun()?.toIsoDateTime() : run
                     var options = options
                     options.run = run
+                    /// Prepared at the first cell and bound at every cell and date
+                    var preparedMapping: MultiDomains.PreparedReaderMapping?
+                    func getReaders(gridpoint: Int) async throws -> MultiDomains.ForecastReaderResult {
+                        if let preparedMapping {
+                            return try await preparedMapping.getReaders(gridpoint: gridpoint)
+                        }
+                        let prepared = try await MultiDomains.PreparedReaderMapping(mapping: mapping, options: options)
+                        preparedMapping = prepared
+                        return try await prepared.getReaders(gridpoint: gridpoint)
+                    }
 
                     if dates.count == 0 {
                         if params.run != nil {
@@ -385,7 +405,7 @@ struct WeatherApiController {
                         var locationId = -1
                         return try await gridpoionts.asyncMap( { gridpoint in
                             locationId += 1
-                            let r = try await domain.getReaders(gridpoint: gridpoint, mapping: mapping, options: options)
+                            let r = try await getReaders(gridpoint: gridpoint)
                             let readers = MultiDomainsReader(domain: domain, readerHourly: r.hourly, readerDaily: r.daily, readerWeekly: r.weekly, readerMonthly: r.monthly, params: params, has15minutely: has15minutely, time: time, timezone: timezone, currentTime: currentTime, temporalResolution: temporalResolution)
                             return .init(timezone: timezone, time: timeLocal, locationId: locationId, results: [readers])
                         })
@@ -400,7 +420,7 @@ struct WeatherApiController {
                         var locationId = -1
                         return try await gridpoionts.asyncMap( { gridpoint in
                             locationId += 1
-                            let r = try await domain.getReaders(gridpoint: gridpoint, mapping: mapping, options: options)
+                            let r = try await getReaders(gridpoint: gridpoint)
                             let readers = MultiDomainsReader(domain: domain, readerHourly: r.hourly, readerDaily: r.daily, readerWeekly: r.weekly, readerMonthly: r.monthly, params: params, has15minutely: has15minutely, time: time, timezone: timezone, currentTime: currentTime, temporalResolution: temporalResolution)
                             return .init(timezone: timezone, time: timeLocal, locationId: locationId, results: [readers])
                         })
@@ -1027,25 +1047,31 @@ enum MultiDomains: String, StringEnumHashable, RawRepresentableString, CaseItera
     typealias RawReaderResult = (reader: any GenericReaderOptionalProtocol<ForecastVariable>, elevation: Float)
 
     protocol RawReaderGroupProtocol {
-        func makeReader(selection: RawReaderSelection, elevation: Float, options: GenericReaderOptions) async throws -> RawReaderResult?
+        /// Prepare the domains of the group once for all locations of a request. Throws `modelRunUnavailable` if no domain has the run.
+        func prepare(options: GenericReaderOptions) async throws -> PreparedSource
+    }
+
+    /// A mapping source prepared for one request. The readers of all locations share its prepared domains.
+    struct PreparedSource {
+        /// Reader at a coordinate or bounding-box output cell, nil if the source does not cover it
+        let makeReader: (_ selection: RawReaderSelection, _ elevation: Float) async throws -> RawReaderResult?
     }
 
     enum RawReaderSelection {
         case point(lat: Float, lon: Float, mode: GridSelectionMode)
         /// Remap each raw source to the bounding-box output cell before deriving variables.
-        case outputGridCell(latitude: Float, longitude: Float)
+        /// `outputGrid` is the cell index in the output grid, read directly by a single-domain source stored on that grid.
+        case outputGridCell(latitude: Float, longitude: Float, outputGrid: (domain: DomainRegistry, gridpoint: Int)? = nil)
 
         func makeReader<Domain: GenericDomain, Variable: GenericVariable>(
-            domain: Domain, elevation: Float, options: GenericReaderOptions
+            prepared: PreparedDomain<Domain, Variable>, elevation: Float
         ) async throws -> GenericReader<Domain, Variable>? {
             switch self {
             case .point(let lat, let lon, let mode):
-                return try await GenericReader(domain: domain, lat: lat, lon: lon, elevation: elevation, mode: mode, options: options)
-            case .outputGridCell(let latitude, let longitude):
-                // Validate before checking coverage, as in the coordinate-based initializer.
-                try await options.validateRun(domain: domain)
-                guard let position = domain.grid.findPoint(lat: latitude, lon: longitude) else { return nil }
-                return try await GenericReader(domain: domain, position: position, modelCoordinates: (latitude, longitude), elevation: elevation, options: options)
+                return try await GenericReader(prepared: prepared, lat: lat, lon: lon, elevation: elevation, mode: mode)
+            case .outputGridCell(let latitude, let longitude, _):
+                guard let position = prepared.domain.grid.findPoint(lat: latitude, lon: longitude) else { return nil }
+                return try await GenericReader(prepared: prepared, position: position, modelCoordinates: (latitude, longitude), elevation: elevation)
             }
         }
     }
@@ -1055,43 +1081,49 @@ enum MultiDomains: String, StringEnumHashable, RawRepresentableString, CaseItera
         let variableType: Variable.Type
         let derivationDomain: Domain
 
-        func makeReader(selection: RawReaderSelection, elevation: Float, options: GenericReaderOptions) async throws -> RawReaderResult? {
-            var resolvedElevation = elevation
+        func prepare(options: GenericReaderOptions) async throws -> PreparedSource {
             var unavailableRun: ForecastApiError?
-            var derivationDomainInitialized = false
-            var hasAvailableRun = false
-            let initialized: [GenericReaderCached<Domain, Variable>] = try await domains.reversed().asyncCompactMap { domain in
+            let prepared: [PreparedDomain<Domain, Variable>] = try await domains.reversed().asyncCompactMap { domain in
                 do {
-                    let rawReader: GenericReader<Domain, Variable>? = try await selection.makeReader(domain: domain, elevation: resolvedElevation, options: options)
-                    hasAvailableRun = true
-                    guard let rawReader else { return nil }
-                    let reader = GenericReaderCached(reader: rawReader)
-                    if resolvedElevation.isNaN {
-                        resolvedElevation = reader.resolvedTargetElevation
-                    }
-                    if domain.domainRegistry == derivationDomain.domainRegistry {
-                        derivationDomainInitialized = true
-                    }
-                    return reader
+                    return try await PreparedDomain(domain: domain, options: options)
                 } catch let error as ForecastApiError {
                     guard case .modelRunUnavailable = error else { throw error }
                     unavailableRun = unavailableRun ?? error
                     return nil
                 }
             }.reversed()
-            guard !initialized.isEmpty else {
-                if !hasAvailableRun, let error = unavailableRun { throw error }
-                return nil
+            if prepared.isEmpty, let unavailableRun {
+                throw unavailableRun
             }
-            // Preserve ordinary spatial coverage; an explicit run may use another generation.
-            guard derivationDomainInitialized || options.run != nil else { return nil }
-            let mixer = GenericReaderMixerSameVariableType(reader: initialized)
-            let reader = VariableHourlyDeriver(
-                reader: mixer,
-                options: options,
-                domainRegistry: derivationDomain.domainRegistry
-            )
-            return (reader, resolvedElevation)
+            return PreparedSource { selection, elevation in
+                var resolvedElevation = elevation
+                var derivationDomainInitialized = false
+                let initialized: [GenericReaderCached<Domain, Variable>] = try await prepared.reversed().asyncCompactMap { prepared in
+                    guard let rawReader = try await selection.makeReader(prepared: prepared, elevation: resolvedElevation) else {
+                        return nil
+                    }
+                    let reader = GenericReaderCached(reader: rawReader)
+                    if resolvedElevation.isNaN {
+                        resolvedElevation = reader.resolvedTargetElevation
+                    }
+                    if prepared.domain.domainRegistry == derivationDomain.domainRegistry {
+                        derivationDomainInitialized = true
+                    }
+                    return reader
+                }.reversed()
+                guard !initialized.isEmpty else {
+                    return nil
+                }
+                // Preserve ordinary spatial coverage; an explicit run may use another generation.
+                guard derivationDomainInitialized || options.run != nil else { return nil }
+                let mixer = GenericReaderMixerSameVariableType(reader: initialized)
+                let reader = VariableHourlyDeriver(
+                    reader: mixer,
+                    options: options,
+                    domainRegistry: derivationDomain.domainRegistry
+                )
+                return (reader, resolvedElevation)
+            }
         }
     }
 
@@ -1099,35 +1131,35 @@ enum MultiDomains: String, StringEnumHashable, RawRepresentableString, CaseItera
         let primary: (PrimaryDomain, PrimaryVariable.Type)
         let supplemental: (SupplementalDomain, SupplementalVariable.Type)
 
-        func makeReader(selection: RawReaderSelection, elevation: Float, options: GenericReaderOptions) async throws -> RawReaderResult? {
-            guard let primaryRawReader: GenericReader<PrimaryDomain, PrimaryVariable> = try await selection.makeReader(
-                domain: primary.0,
-                elevation: elevation,
-                options: options
-            ) else {
-                return nil
-            }
-            let primaryReader = GenericReaderCached(reader: primaryRawReader)
-            let resolvedElevation = elevation.isFinite ? elevation : primaryReader.resolvedTargetElevation
-            let supplementalReader: GenericReaderCached<SupplementalDomain, SupplementalVariable>?
+        func prepare(options: GenericReaderOptions) async throws -> PreparedSource {
+            let primaryDomain = try await PreparedDomain<PrimaryDomain, PrimaryVariable>(domain: primary.0, options: options)
+            let supplementalDomain: PreparedDomain<SupplementalDomain, SupplementalVariable>?
             do {
-                let rawReader: GenericReader<SupplementalDomain, SupplementalVariable>? = try await selection.makeReader(
-                    domain: supplemental.0, elevation: resolvedElevation, options: options
-                )
-                supplementalReader = rawReader.map { GenericReaderCached(reader: $0) }
+                supplementalDomain = try await PreparedDomain(domain: supplemental.0, options: options)
             } catch ForecastApiError.modelRunUnavailable {
-                supplementalReader = nil
+                supplementalDomain = nil
             }
-            let rawReaders: [any GenericReaderProtocol] = [supplementalReader].compactMap { $0 } + [primaryReader]
-            let mixer = GenericReaderMixerByVariableName<VariableSchemaUnion<PrimaryVariable, SupplementalVariable>>(
-                reader: rawReaders
-            )
-            let reader = VariableHourlyDeriver(
-                reader: mixer,
-                options: options,
-                domainRegistry: primary.0.domainRegistry
-            )
-            return (reader, resolvedElevation)
+            return PreparedSource { selection, elevation in
+                guard let primaryRawReader = try await selection.makeReader(prepared: primaryDomain, elevation: elevation) else {
+                    return nil
+                }
+                let primaryReader = GenericReaderCached(reader: primaryRawReader)
+                let resolvedElevation = elevation.isFinite ? elevation : primaryReader.resolvedTargetElevation
+                var supplementalReader: GenericReaderCached<SupplementalDomain, SupplementalVariable>?
+                if let supplementalDomain, let rawReader = try await selection.makeReader(prepared: supplementalDomain, elevation: resolvedElevation) {
+                    supplementalReader = GenericReaderCached(reader: rawReader)
+                }
+                let rawReaders: [any GenericReaderProtocol] = [supplementalReader].compactMap { $0 } + [primaryReader]
+                let mixer = GenericReaderMixerByVariableName<VariableSchemaUnion<PrimaryVariable, SupplementalVariable>>(
+                    reader: rawReaders
+                )
+                let reader = VariableHourlyDeriver(
+                    reader: mixer,
+                    options: options,
+                    domainRegistry: primary.0.domainRegistry
+                )
+                return (reader, resolvedElevation)
+            }
         }
     }
 
@@ -1142,14 +1174,23 @@ enum MultiDomains: String, StringEnumHashable, RawRepresentableString, CaseItera
             /// Mix raw variables within the group before deriving forecast variables.
             case mixedBeforeDerivation(any RawReaderGroupProtocol)
 
-            func makeReader(lat: Float, lon: Float, elevation: Float, mode: GridSelectionMode, options: GenericReaderOptions) async throws -> RawReaderResult? {
+            /// Throws `modelRunUnavailable` if the source does not have the requested run.
+            func prepare(options: GenericReaderOptions) async throws -> PreparedSource {
                 switch self {
                 case .domain(let domain, let variable):
-                    guard let reader = try await domain.makeDerivedHourly(variableType: variable, lat: lat, lon: lon, elevation: elevation, mode: mode, options: options) else { return nil }
-                    return (reader, reader.resolvedTargetElevation)
+                    return try await domain.prepareDerivedHourly(variableType: variable, options: options)
                 case .mixedBeforeDerivation(let group):
-                    return try await group.makeReader(selection: .point(lat: lat, lon: lon, mode: mode), elevation: elevation, options: options)
+                    return try await group.prepare(options: options)
                 }
+            }
+
+            /// Whether the source, if it lacks the requested run, reports that for this bounding-box cell.
+            /// A single domain reports it only for cells it covers, a group always.
+            func reportsUnavailableRun(at selection: RawReaderSelection) -> Bool {
+                guard case .domain(let domain, _) = self, case .outputGridCell(let latitude, let longitude, let outputGrid) = selection else {
+                    return true
+                }
+                return domain.domainRegistry == outputGrid?.domain || domain.grid.findPoint(lat: latitude, lon: longitude) != nil
             }
         }
 
@@ -1213,7 +1254,7 @@ enum MultiDomains: String, StringEnumHashable, RawRepresentableString, CaseItera
             var hasAvailableRun = false
             let readers: [any GenericReaderOptionalProtocol<ForecastVariable>] = try await sources.reversed().asyncCompactMap { source in
                 do {
-                    let result = try await source.makeReader(lat: lat, lon: lon, elevation: elevation, mode: mode, options: options)
+                    let result = try await source.prepare(options: options).makeReader(.point(lat: lat, lon: lon, mode: mode), elevation)
                     // Successful construction can return nil outside the grid, but the run exists.
                     hasAvailableRun = true
                     guard let result else { return nil }
@@ -1231,11 +1272,88 @@ enum MultiDomains: String, StringEnumHashable, RawRepresentableString, CaseItera
         }
 
         func getReaders(lat: Float, lon: Float, elevation: Float, mode: GridSelectionMode, options: GenericReaderOptions) async throws -> ForecastReaderResult? {
-            let forecast = try await Self.makeDomainReaders(sources: primary, lat: lat, lon: lon, elevation: elevation, mode: mode, options: options)
-            if !forecast.hasAvailableRun, let error = forecast.unavailableRun { throw error }
-            if requirePrimaryCoverage && forecast.readers.isEmpty { return nil }
-            let supplemental = try await Self.makeDomainReaders(sources: secondary, lat: lat, lon: lon, elevation: forecast.elevation, mode: mode, options: options)
-            return MultiDomains.hourlyToMultiSameType(supplemental.readers + forecast.readers, prefetchAllReaders: prefetchAllReaders, smoothTransitions: smoothTransitions)
+            return try await PreparedReaderMapping(mapping: self, options: options).getReaders(lat: lat, lon: lon, elevation: elevation, mode: mode)
+        }
+    }
+
+    /// A `DomainReaderMapping` prepared once for all locations of a request. Each location binds readers to the prepared
+    /// sources, so runs, static files and series directories are resolved once instead of once per location.
+    final class PreparedReaderMapping {
+        let mapping: DomainReaderMapping
+        private let options: GenericReaderOptions
+        /// Primary sources with the requested run, lowest priority first
+        private let primary: [PreparedSource]
+        /// Primary sources without the requested run, in mapping order
+        private let unavailablePrimary: [(source: Source, error: ForecastApiError)]
+        /// Error of a location if no primary source has the run, as reported by the per-location path
+        private let noPrimaryRun: ForecastApiError?
+        /// Prepared when the first location is covered by a primary source
+        private var secondary: [PreparedSource]?
+
+        init(mapping: DomainReaderMapping, options: GenericReaderOptions) async throws {
+            var unavailable = [(source: Source, error: ForecastApiError)]()
+            // Prepare in reverse order, as readers were constructed per location, so the same error is reported first
+            let primary: [PreparedSource] = try await mapping.primary.reversed().asyncCompactMap { source in
+                do {
+                    return try await source.prepare(options: options)
+                } catch let error as ForecastApiError {
+                    guard case .modelRunUnavailable = error else { throw error }
+                    unavailable.append((source, error))
+                    return nil
+                }
+            }.reversed()
+            self.mapping = mapping
+            self.options = options
+            self.primary = primary
+            self.unavailablePrimary = unavailable.reversed()
+            self.noPrimaryRun = primary.isEmpty ? unavailable.first?.error : nil
+        }
+
+        private static func makeReaders(sources: [PreparedSource], selection: RawReaderSelection, elevation: Float) async throws -> (readers: [any GenericReaderOptionalProtocol<ForecastVariable>], elevation: Float) {
+            var elevation = elevation
+            let readers: [any GenericReaderOptionalProtocol<ForecastVariable>] = try await sources.reversed().asyncCompactMap { source in
+                guard let result = try await source.makeReader(selection, elevation) else { return nil }
+                if elevation.isNaN {
+                    elevation = result.elevation
+                }
+                return result.reader
+            }.reversed()
+            return (readers, elevation)
+        }
+
+        func getReaders(lat: Float, lon: Float, elevation: Float, mode: GridSelectionMode) async throws -> ForecastReaderResult? {
+            if let noPrimaryRun { throw noPrimaryRun }
+            let selection = RawReaderSelection.point(lat: lat, lon: lon, mode: mode)
+            let forecast = try await Self.makeReaders(sources: primary, selection: selection, elevation: elevation)
+            if mapping.requirePrimaryCoverage && forecast.readers.isEmpty { return nil }
+            if secondary == nil {
+                // Secondary sources without the run are skipped
+                secondary = try await mapping.secondary.reversed().asyncCompactMap { source in
+                    do {
+                        return try await source.prepare(options: options)
+                    } catch ForecastApiError.modelRunUnavailable {
+                        return nil
+                    }
+                }.reversed()
+            }
+            let supplemental = try await Self.makeReaders(sources: secondary ?? [], selection: selection, elevation: forecast.elevation)
+            return MultiDomains.hourlyToMultiSameType(supplemental.readers + forecast.readers, prefetchAllReaders: mapping.prefetchAllReaders, smoothTransitions: mapping.smoothTransitions)
+        }
+
+        /// Readers for one cell of a bounding-box request on `mapping.gridForBoundingBoxRequests`
+        func getReaders(gridpoint: Int) async throws -> ForecastReaderResult {
+            guard let gridForBoundingBoxRequests = mapping.gridForBoundingBoxRequests else {
+                return (nil, nil, nil, nil)
+            }
+            let coordinate = gridForBoundingBoxRequests.grid.getCoordinates(gridpoint: gridpoint)
+            let selection = RawReaderSelection.outputGridCell(latitude: coordinate.latitude, longitude: coordinate.longitude, outputGrid: (gridForBoundingBoxRequests.domainRegistry, gridpoint))
+            let readers = try await primary.asyncCompactMap { try await $0.makeReader(selection, .nan)?.reader }
+            if readers.isEmpty, let error = unavailablePrimary.first(where: { $0.source.reportsUnavailableRun(at: selection) })?.error {
+                throw error
+            }
+            // Keep an empty reader so an unmapped output cell still produces null forecast columns.
+            let hourly = GenericReaderMultiSameType<ForecastVariable>(reader: readers, prefetchAllReaders: mapping.prefetchAllReaders, smoothTransitions: mapping.smoothTransitions)
+            return (hourly, hourly.makeDailyAggregator(), nil, nil)
         }
     }
 
@@ -2349,34 +2467,20 @@ enum MultiDomains: String, StringEnumHashable, RawRepresentableString, CaseItera
         return try await getReaders(gridpoint: gridpoint, mapping: mapping, options: options)
     }
 
-    /// Reuse the resolved mapping for every cell of a bounding-box request.
     func getReaders(gridpoint: Int, mapping: DomainReaderMapping?, options: GenericReaderOptions) async throws -> ForecastReaderResult {
-        guard let mapping,
-              let gridForBoundingBoxRequests = mapping.gridForBoundingBoxRequests else {
+        guard let mapping else {
             return (nil, nil, nil, nil)
         }
-        let coordinate = gridForBoundingBoxRequests.grid.getCoordinates(gridpoint: gridpoint)
-        var unavailableRun: ForecastApiError?
-        let readers: [any GenericReaderOptionalProtocol<ForecastVariable>] = try await mapping.primary.asyncCompactMap { source in
-            do {
-                switch source {
-                case .domain(let domain, let variable):
-                    let position = domain.domainRegistry == gridForBoundingBoxRequests.domainRegistry ? gridpoint : domain.grid.findPoint(lat: coordinate.latitude, lon: coordinate.longitude)
-                    guard let position else { return nil }
-                    return try await domain.makeDerivedHourly(variableType: variable, position: position, modelCoordinates: coordinate, options: options)
-                case .mixedBeforeDerivation(let group):
-                    return try await group.makeReader(selection: .outputGridCell(latitude: coordinate.latitude, longitude: coordinate.longitude), elevation: .nan, options: options)?.reader
-                }
-            } catch let error as ForecastApiError {
-                guard case .modelRunUnavailable = error else { throw error }
-                unavailableRun = unavailableRun ?? error
-                return nil
-            }
+        return try await PreparedReaderMapping(mapping: mapping, options: options).getReaders(gridpoint: gridpoint)
+    }
+
+    /// Readers of a model with a `DomainReaderMapping`, prepared once for all locations of a request.
+    /// Nil for models that construct their readers per location in `getReaders`.
+    func prepareReaders(options: GenericReaderOptions, include15Min: Bool) async throws -> PreparedReaderMapping? {
+        guard let mapping = try await getDomainAndVariable(include15Min: include15Min) else {
+            return nil
         }
-        if readers.isEmpty, let error = unavailableRun { throw error }
-        // Keep an empty reader so an unmapped output cell still produces null forecast columns.
-        let hourly = GenericReaderMultiSameType<ForecastVariable>(reader: readers, prefetchAllReaders: mapping.prefetchAllReaders, smoothTransitions: mapping.smoothTransitions)
-        return (hourly, hourly.makeDailyAggregator(), nil, nil)
+        return try await PreparedReaderMapping(mapping: mapping, options: options)
     }
 
     func genericDomain() async throws -> (any GenericDomain)? {
