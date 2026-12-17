@@ -243,6 +243,12 @@ public func configure(_ app: Application) throws {
     app.middleware.use(ErrorMiddleware.custom(environment: app.environment))
     //app.middleware.use(FileMiddleware(publicDirectory: app.directory.publicDirectory))
 
+    // Decompressed chunks shared by all API requests. Bounded across all files, least recently used chunks are evicted.
+    // Only for the API server: downloaders read each chunk once.
+    if (app.environment.arguments.dropFirst().first ?? "serve") == "serve" {
+        OmDecodedChunkCache.shared.capacityBytes = try ByteSizeParser.parseSizeStringToBytes(Environment.get("DECODED_CHUNK_CACHE_SIZE") ?? "2GB")
+    }
+
     app.commands.use(BenchmarkCommand(), as: "benchmark")
     app.commands.use(VersionCommand(), as: "version")
     app.asyncCommands.use(MigrationCommand(), as: "migration")
