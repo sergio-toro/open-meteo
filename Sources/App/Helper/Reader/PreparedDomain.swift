@@ -17,6 +17,11 @@ final class RequestPlanContext {
         return 64 * 1024 * 1024
     }()
 
+    /// Benchmark switches (temporary, wip only): PLAN_RETAIN=0 reads every payload through the directory,
+    /// PLAN_ABSENT=0 reads absent series as NaN arrays through the normal interpolation path.
+    static let retainPayloads = ProcessInfo.processInfo.environment["PLAN_RETAIN"] != "0"
+    static let absentShortcut = ProcessInfo.processInfo.environment["PLAN_ABSENT"] != "0"
+
     let maxSlabBytes: Int
     /// Bytes of decoded spatial segments currently held by the prepared domains of this request.
     fileprivate(set) var slabBytes = 0
@@ -178,7 +183,7 @@ final class PreparedDomain<Domain: GenericDomain, Variable: GenericVariable> {
         /// the directory, so it gets the same single retry on a reopened file as an uncached read.
         /// Remote payloads always take the directory path.
         private func withPayload<R>(_ slot: PayloadSlot, fn: (OmFileLocalRemoteOmReader) async throws -> R) async throws -> R? {
-            guard directory.remote == nil else {
+            guard directory.remote == nil, RequestPlanContext.retainPayloads else {
                 return try await withDirectory(slot, fn: fn)
             }
             let omFile: OmFileLocalRemoteOmReader
@@ -527,6 +532,9 @@ final class PreparedDomain<Domain: GenericDomain, Variable: GenericVariable> {
         let series = try await resolveSeries(variable: variable, time: time)
         switch series {
         case .absent:
+            guard RequestPlanContext.absentShortcut else {
+                return [Float](repeating: .nan, count: time.time.count)
+            }
             return nil
         case .runFile(let file, let retainedPayload):
             return try await readRunFile(
@@ -653,7 +661,8 @@ final class PreparedDomain<Domain: GenericDomain, Variable: GenericVariable> {
         let nTime = indexTime.count
         var start = indexTime.lowerBound
 
-        if splitter.masterTimeRange == nil,
+        if RequestPlanContext.absentShortcut,
+           splitter.masterTimeRange == nil,
            directory.yearRange.isEmpty,
            splitter.nMembers <= 1,
            indexTime.divideRoundedUp(divisor: splitter.nTimePerFile).clamped(to: directory.chunkRange).isEmpty {
