@@ -103,7 +103,7 @@ import OmTime
             .surface(.init(.surface_pressure, 0)),
             .surface(.init(.rain, 0)),
             .surface(.init(.snowfall_water_equivalent, 0)),
-            .pressure(.init(ForecastPressureVariable(variable: .wind_direction, level: 850), false))
+            .pressure(.init(variable: ForecastPressureVariable(variable: .wind_direction, level: 850), isSpread: false))
         ]
 
         for loc in locations {
@@ -239,7 +239,7 @@ private struct PlanTestDomain: GenericDomain {
     var omFileLength: Int { 512 }
 }
 
-private struct PlanTestVariable: GenericVariable {
+private struct PlanTestVariable: GenericVariable, Hashable {
     let file: String
     var unit: SiUnit = .celsius
     var interpolation: ReaderInterpolation = .linear
