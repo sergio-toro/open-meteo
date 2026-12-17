@@ -824,7 +824,7 @@ final class PreparedDomain<Domain: GenericDomain, Variable: GenericVariable> {
             )
             return slab
         }
-        guard let segment = decoded else { return }
+        guard let decoded, let segment = decoded else { return }
         wideSegmentDecodeCount += 1
         insertSlab(key, data: segment, endLocation: endLocation)
         let source = (position - segmentStart) * nFileTime

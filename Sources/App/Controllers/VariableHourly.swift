@@ -574,9 +574,18 @@ enum ForecastPressureVariableType: String, StringEnumHashable, GenericVariableMi
     }
 }
 
-struct ForecastPressureVariable: PressureVariableRespresentable, GenericVariableMixable {
+struct ForecastPressureVariable: PressureVariableRespresentable, Hashable, GenericVariableMixable {
     let variable: ForecastPressureVariableType
     let level: Int
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.variable == rhs.variable && lhs.level == rhs.level
+    }
+
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(variable)
+        hasher.combine(level)
+    }
 }
 
 /// Available pressure level variables
@@ -597,9 +606,18 @@ enum ForecastHeightVariableType: String, StringEnumHashable, GenericVariableMixa
     case vertical_velocity
 }
 
-struct ForecastHeightVariable: HeightVariableRespresentable, GenericVariableMixable {
+struct ForecastHeightVariable: HeightVariableRespresentable, Hashable, GenericVariableMixable {
     let variable: ForecastHeightVariableType
     let level: Int
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.variable == rhs.variable && lhs.level == rhs.level
+    }
+
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(variable)
+        hasher.combine(level)
+    }
 }
 
 typealias ForecastVariable = SurfacePressureAndHeightVariable<VariableAndPreviousDay, VariableOrSpread<ForecastPressureVariable>, ForecastHeightVariable>
@@ -714,7 +732,7 @@ struct GenericReaderProtocolOptionally<Reader: GenericReaderProtocol>: GenericRe
     }
 }
 
-private typealias SurroundingPressureLevels = (lowerLevel: Int, upperLevel: Int)
+fileprivate typealias SurroundingPressureLevels = (lowerLevel: Int, upperLevel: Int)
 
 /// API pressure levels that must be interpolated because a domain does not store them directly.
 private let pressureLevelInterpolationTable: [DomainRegistry: [Int: SurroundingPressureLevels]] = [
@@ -739,7 +757,7 @@ private let pressureLevelInterpolationTable: [DomainRegistry: [Int: SurroundingP
     ],
 ]
 
-private struct VariableHourlyDerivationCompatibility {
+fileprivate struct VariableHourlyDerivationCompatibility {
     enum ConvectivePrecipitation: Equatable {
         case storedShowers
         case zeroWherePrecipitationIsAvailable

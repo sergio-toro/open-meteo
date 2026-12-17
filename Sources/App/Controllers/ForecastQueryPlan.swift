@@ -71,36 +71,6 @@ final class PreparedSingleDomainHourlySource<Domain: GenericDomain, Variable: Ge
         }
     }
 
-extension GenericDomain {
-    func prepareSingleHourlySource<Variable: GenericVariable>(
-        variableType: Variable.Type,
-        options: GenericReaderOptions,
-        context: RequestPlanContext
-    ) async throws -> some PreparedHourlySourceProtocol {
-        try await PreparedSingleDomainHourlySource<Self, Variable>(
-            domain: self,
-            variableType: variableType,
-            options: options,
-            context: context
-        )
-    }
-
-    fileprivate func prepareRawProbabilityDomain(
-        options: GenericReaderOptions,
-        context: RequestPlanContext
-    ) async throws -> (any PreparedRawProbabilityDomainProtocol)? {
-        do {
-            return try await PreparedDomain<Self, ProbabilityVariable>(
-                domain: self,
-                options: options,
-                context: context
-            )
-        } catch ForecastApiError.modelRunUnavailable {
-            return nil
-        }
-    }
-}
-
     func bind(
         lat: Float,
         lon: Float,
@@ -175,6 +145,36 @@ extension GenericDomain {
                 reader: BoundCachedDomainReader(reader: bound),
                 plan: deriverPlan
             )
+        }
+    }
+}
+
+extension GenericDomain {
+    func prepareSingleHourlySource<Variable: GenericVariable>(
+        variableType: Variable.Type,
+        options: GenericReaderOptions,
+        context: RequestPlanContext
+    ) async throws -> some PreparedHourlySourceProtocol {
+        try await PreparedSingleDomainHourlySource<Self, Variable>(
+            domain: self,
+            variableType: variableType,
+            options: options,
+            context: context
+        )
+    }
+
+    fileprivate func prepareRawProbabilityDomain(
+        options: GenericReaderOptions,
+        context: RequestPlanContext
+    ) async throws -> (any PreparedRawProbabilityDomainProtocol)? {
+        do {
+            return try await PreparedDomain<Self, ProbabilityVariable>(
+                domain: self,
+                options: options,
+                context: context
+            )
+        } catch ForecastApiError.modelRunUnavailable {
+            return nil
         }
     }
 }
@@ -1544,7 +1544,7 @@ struct PreparedModelPlan {
 
 extension MultiDomains.SameVariableReaderGroup {
     func prepareHourlySource(options: GenericReaderOptions, context: RequestPlanContext) async throws -> any PreparedHourlySourceProtocol {
-        try await PreparedSameVariableGroupSource(
+        try await PreparedSameVariableGroupSource<Domain, Variable>(
             domains: domains,
             derivationDomain: derivationDomain,
             options: options,
