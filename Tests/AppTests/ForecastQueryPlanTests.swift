@@ -242,7 +242,7 @@ private struct PlanTestDomain: GenericDomain {
 private struct PlanTestVariable: GenericVariable, Hashable {
     let file: String
     var unit: SiUnit = .celsius
-    var interpolation: ReaderInterpolation = .linear
+    var interpolation: ReaderInterpolation { .linear }
 
     init(file: String, unit: SiUnit = .celsius) {
         self.file = file
