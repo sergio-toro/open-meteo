@@ -912,8 +912,8 @@ fileprivate struct VariableHourlyDerivationCompatibility {
 /// process-wide mutable cache or lock.
 final class HourlyDeriverPlan<Reader: GenericReaderProtocol> {
     let options: GenericReaderOptions
-    let compatibility: VariableHourlyDerivationCompatibility
-    let pressureLevelInterpolations: [Int: SurroundingPressureLevels]
+    fileprivate let compatibility: VariableHourlyDerivationCompatibility
+    fileprivate let pressureLevelInterpolations: [Int: SurroundingPressureLevels]
     let windProjection: LambertConformalConicProjection?
 
     private var standard = [ForecastVariable: DerivedMapping<Reader.MixingVar>?]()
@@ -989,8 +989,8 @@ struct VariableHourlyDeriver<Reader: GenericReaderProtocol>: GenericDeriverProto
 /// statically guarantees that no closure accidentally captures a specific coordinate's reader.
 struct VariableHourlyMappingBuilder<Reader: GenericReaderProtocol> {
     let options: GenericReaderOptions
-    let compatibility: VariableHourlyDerivationCompatibility
-    let pressureLevelInterpolations: [Int: SurroundingPressureLevels]
+    fileprivate let compatibility: VariableHourlyDerivationCompatibility
+    fileprivate let pressureLevelInterpolations: [Int: SurroundingPressureLevels]
     let windProjection: LambertConformalConicProjection?
     let correctsElevation: Bool
 
