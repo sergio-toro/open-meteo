@@ -295,6 +295,10 @@ struct OmFileSplitter {
                 continue
             }
             try await directory.withChunk(index: timeChunk, payloadType: OmFileType.self) { omFile in
+                if let shared, location.count == 1, omFile.reader.getDimensionsCount() == 3 {
+                    try await omFile.reader.read3D(into: &out, ny: ny, nx: nx, location: location.lowerBound, timeOffsets: (offsets.file, offsets.array.add(delta)), decoded: shared.decodedChunks, directory: directory, timeChunk: timeChunk)
+                    return
+                }
                 try await omFile.reader.read3D(into: &out, ny: ny, nx: nx, nTime: nTime, nMembers: nMembers, location: location, level: level, timeOffsets: (offsets.file, offsets.array.add(delta)))
             }
         }

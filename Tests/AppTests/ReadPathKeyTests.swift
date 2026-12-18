@@ -1,4 +1,5 @@
 import Foundation
+import OmFileFormat
 import Testing
 @testable import App
 
@@ -136,6 +137,33 @@ import Testing
             let expected = try #require(await separate.get(variable: variable, time: time))
             let result = try #require(await shared.get(variable: variable, time: time))
             #expect(result.data == expected.data)
+        }
+    }
+
+    @Test func decodedChunksMatchDirectReads() async throws {
+        let path = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).om").path
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        // The last chunk of each row only holds 2 of 4 cells
+        let (ny, nx, nt) = (3, 10, 12)
+        let values = (0..<ny * nx * nt).map { $0 % 17 == 0 ? Float.nan : Float($0) }
+        let handle = try FileHandle.createNewFile(file: path)
+        let writer = OmFileWriter(fn: handle, initialCapacity: 1024)
+        let array = try writer.prepareArray(type: Float.self, dimensions: [3, 10, 12], chunkDimensions: [1, 4, 12], compression: .pfor_delta2d_int16, scale_factor: 10, add_offset: 0)
+        try array.writeData(array: values)
+        let variable = try writer.write(array: array.finalise(), name: "data", children: [])
+        try writer.writeTrailer(rootVariable: variable)
+
+        let reader = try await OmFileReader(mmapFile: path).expectArray(of: Float.self)
+        let directory = OmFileSystemManager.SeriesDirectory(local: nil, remote: nil)
+        let decoded = DecodedChunks()
+        for location in [0, 3, 4, 9, 8, 13, 29, 0] {
+            for offsets in [(file: 2..<9, array: 1..<8), (file: 0..<12, array: 0..<12)] {
+                var expected = [Float](repeating: -1, count: 12)
+                var result = expected
+                try await reader.read3D(into: &expected, ny: ny, nx: nx, nTime: 12, nMembers: 1, location: location..<location + 1, level: 0, timeOffsets: offsets)
+                try await reader.read3D(into: &result, ny: ny, nx: nx, location: location, timeOffsets: offsets, decoded: decoded, directory: directory, timeChunk: 0)
+                #expect(result.map(\.bitPattern) == expected.map(\.bitPattern))
+            }
         }
     }
 }
