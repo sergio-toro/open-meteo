@@ -233,6 +233,10 @@ struct GenericReader<Domain: GenericDomain, Variable: GenericVariable>: GenericR
         guard variable.supportsTimeRange(time.time) else {
             return DataAndUnit(Array(repeating: .nan, count: time.time.count), variable.unit)
         }
+        // Mixed models often do not store a variable. Interpolation and aggregation would only return NaN again.
+        if run == nil, let shared, try await shared.seriesDirectory(domain: domain.domainRegistry, variable: variable.omFileName.file, time: time) == nil {
+            return scale(data: Array(repeating: .nan, count: time.time.count), isElevationCorrectable: false, unit: variable.unit)
+        }
         if time.dtSeconds == domain.dtSeconds {
             let data = try await readRaw(variable: variable, time: time)
             return scale(data: data, isElevationCorrectable: variable.isElevationCorrectable, unit: variable.unit)
