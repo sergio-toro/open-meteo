@@ -14,7 +14,7 @@ where RawValue == String, Variable.RawValue == String {
 extension PressureVariableRespresentable {
     init?(rawValue: String) {
         guard let pos = rawValue.lastIndex(of: "_"),
-            let posEnd = rawValue[pos..<rawValue.endIndex].range(of: "hPa")
+            let posEnd = rawValue[pos..<rawValue.endIndex].range(ofUnit: "hPa")
         else {
             return nil
         }
@@ -88,7 +88,7 @@ extension HeightVariableRespresentable {
     
     init?(rawValue: String) {
         guard let pos = rawValue.lastIndex(of: "_"),
-            let posEnd = rawValue[pos..<rawValue.endIndex].range(of: "m")
+            let posEnd = rawValue[pos..<rawValue.endIndex].range(ofUnit: "m")
         else {
             return nil
         }
@@ -142,6 +142,17 @@ extension HeightVariableRespresentable where Self: Hashable, Variable: Hashable 
     func hash(into hasher: inout Hasher) {
         hasher.combine(variable)
         hasher.combine(level)
+    }
+}
+
+extension Substring {
+    /// Same result as `range(of:)` for an ASCII `unit`. ASCII text, as in all stored variable names, is searched byte-wise
+    /// because Foundation's string search dominated parsing variable names while deriving variables.
+    fileprivate func range(ofUnit unit: String) -> Range<String.Index>? {
+        guard utf8.allSatisfy({ $0 < 0x80 }) else {
+            return range(of: unit)
+        }
+        return utf8.firstRange(of: unit.utf8)
     }
 }
 
