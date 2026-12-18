@@ -143,6 +143,9 @@ struct GenericReader<Domain: GenericDomain, Variable: GenericVariable>: GenericR
     /// Selected and validated at initialization; shared by every read from this reader.
     let run: IsoDateTime?
 
+    /// Files opened by other locations of the same request
+    private let shared: SharedReaderState?
+
     var modelDtSeconds: Int {
         return domain.dtSeconds
     }
@@ -166,6 +169,7 @@ struct GenericReader<Domain: GenericDomain, Variable: GenericVariable>: GenericR
         self.modelLon = coords.longitude
         self.omFileSplitter = OmFileSplitter(domain)
         self.run = options.run
+        self.shared = options.shared
     }
 
     /// Return nil outside the grid. A missing requested run throws during initialization.
@@ -181,6 +185,7 @@ struct GenericReader<Domain: GenericDomain, Variable: GenericVariable>: GenericR
         self.modelElevation = gridpoint.gridElevation
         self.targetElevation = elevation.isNaN ? gridpoint.gridElevation.numeric : elevation
         self.run = options.run
+        self.shared = options.shared
 
         omFileSplitter = OmFileSplitter(domain)
 
@@ -191,7 +196,7 @@ struct GenericReader<Domain: GenericDomain, Variable: GenericVariable>: GenericR
     func prefetchData(variable: Variable, time: TimerangeDtAndSettings) async throws {
         guard variable.supportsTimeRange(time.time) else { return }
         if time.dtSeconds == domain.dtSeconds {
-            try await omFileSplitter.willNeed(variable: variable.omFileName.file, location: position..<position + 1, level: time.ensembleMemberLevel, time: time, run: run)
+            try await omFileSplitter.willNeed(variable: variable.omFileName.file, location: position..<position + 1, level: time.ensembleMemberLevel, time: time, run: run, shared: shared)
             return
         }
 
@@ -200,12 +205,12 @@ struct GenericReader<Domain: GenericDomain, Variable: GenericVariable>: GenericR
             time.time.forAggregationTo(modelDt: domain.dtSeconds, interpolation: interpolationType) :
             time.time.forInterpolationTo(modelDt: domain.dtSeconds, interpolation: interpolationType)
 
-        try await omFileSplitter.willNeed(variable: variable.omFileName.file, location: position..<position + 1, level: time.ensembleMemberLevel, time: time.with(time: timeRead), run: run)
+        try await omFileSplitter.willNeed(variable: variable.omFileName.file, location: position..<position + 1, level: time.ensembleMemberLevel, time: time.with(time: timeRead), run: run, shared: shared)
     }
 
     /// Read
     private func readRaw(variable: Variable, time: TimerangeDtAndSettings) async throws -> [Float] {
-        return try await omFileSplitter.read(variable: variable, location: position..<position + 1, level: time.ensembleMemberLevel, time: time, run: run)
+        return try await omFileSplitter.read(variable: variable, location: position..<position + 1, level: time.ensembleMemberLevel, time: time, run: run, shared: shared)
     }
     
     /// Scale and apply elevation correction. Must be done after temporal interpolation to preserve scaling

@@ -157,11 +157,19 @@ extension OmFileSystemManager {
         return SeriesDirectory(local: local, remote: remote)
     }
 
-    struct SeriesDirectory {
+    final class SeriesDirectory {
         /// A local index always retains the directory needed to open its files.
         let local: (index: OmFileSeriesIndex<OmFileSystemLocal.File>, directory: OmFileSystemLocal.Directory)?
         /// A remote index always retains the context needed to read its files.
         let remote: (index: OmFileSeriesIndex<OmFileSystemS3.File>, context: OmFileSystemS3.DirectoryWithContext)?
+
+        /// Payloads of local files that were already read through this directory.
+        private var localPayloads = [ObjectIdentifier: any OmFilePayload]()
+
+        init(local: (index: OmFileSeriesIndex<OmFileSystemLocal.File>, directory: OmFileSystemLocal.Directory)?, remote: (index: OmFileSeriesIndex<OmFileSystemS3.File>, context: OmFileSystemS3.DirectoryWithContext)?) {
+            self.local = local
+            self.remote = remote
+        }
 
         /// If local files are present, do not read future chunks from the remote server.
         /// This keeps current forecasts local while allowing remote fallback for older chunks.
@@ -197,9 +205,21 @@ extension OmFileSystemManager {
         /// Keep both candidates until the local read succeeds, so a deleted local file can
         /// fall back to its remote copy without refreshing the directory snapshot.
         private func withFile<R, Key: OmFileManagable>(local: OmFileSystemLocal.File?, remote: OmFileSystemS3.File?, payloadType: Key.Type, fn: (Key.Payload) async throws -> R) async throws -> R? {
-            if let file = local, let local = self.local,
-               let result = try await file.with(payloadType: Key.Payload.self, in: local.directory, fn: fn) {
-                return result
+            if let file = local, let local = self.local {
+                let id = ObjectIdentifier(file)
+                if let payload = localPayloads[id] as? Key.Payload {
+                    do {
+                        return try await fn(payload)
+                    } catch where error.isStaleFileRead {
+                        // Another machine replaced the file. Open it again below.
+                    }
+                }
+                if let result = try await file.with(payloadType: Key.Payload.self, in: local.directory, fn: { payload in
+                    localPayloads[id] = payload
+                    return try await fn(payload)
+                }) {
+                    return result
+                }
             }
             guard let file = remote, let remote = self.remote else { return nil }
             return try await remote.context.withContext(file: file).with(fn: fn)
