@@ -325,6 +325,7 @@ struct WeatherApiController {
                 }
                 OmMetrics.recordModelRequest(models: domains, locationCount: coordinates.count)
                 let isSingleLocation = coordinates.count == 1
+                let shared = isSingleLocation ? nil : SharedReaderState()
                 locations = try await coordinates.asyncMap { prepared in
                     let coordinates = prepared.coordinate
                     let timezone = prepared.timezone
@@ -336,6 +337,7 @@ struct WeatherApiController {
                         let run = (domain.useLatestRun && run == nil) ? try await domain.getDomainAndVariable()?.gridForBoundingBoxRequests?.getLatestFullRun()?.toIsoDateTime() : run
                         var options = options
                         options.run = run
+                        options.shared = shared
                         guard let r = try await domain.getReaders(lat: coordinates.latitude, lon: coordinates.longitude, elevation: coordinates.elevation, mode: cellSelection, options: options, biasCorrection: biasCorrection, include15Min: include15Min) else {
                             return nil
                         }
@@ -375,6 +377,7 @@ struct WeatherApiController {
                     let run = (domain.useLatestRun && run == nil) ? try await mapping?.gridForBoundingBoxRequests?.getLatestFullRun()?.toIsoDateTime() : run
                     var options = options
                     options.run = run
+                    options.shared = SharedReaderState()
 
                     if dates.count == 0 {
                         if params.run != nil {

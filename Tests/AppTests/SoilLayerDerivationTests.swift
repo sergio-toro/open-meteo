@@ -72,7 +72,7 @@ import Testing
         let subhourly = VariableHourlyDeriver(reader: SoilReader<NcepRrfs15MinVariable>(), options: options, domainRegistry: .ncep_rrfs_conus_15min)
         for kind in ["temperature", "moisture"] {
             for layer in ["0_to_10", "10_to_40", "40_to_100", "100_to_200"] {
-                let variable = try #require(ForecastSurfaceVariable(rawValue: "soil_\(kind)_\(layer)cm"))
+                let variable = try #require(ForecastVariable(rawValue: "soil_\(kind)_\(layer)cm"))
                 #expect(ensemble.getDeriverMap(variable: variable) == nil)
                 #expect(subhourly.getDeriverMap(variable: variable) == nil)
             }

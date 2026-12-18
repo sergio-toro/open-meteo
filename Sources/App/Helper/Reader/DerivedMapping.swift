@@ -32,6 +32,8 @@ indirect enum DerivedMapping<Variable>: GenericVariableMixable {
     /// Requires static soil types encoded using the ERA5 classification.
     case soilMoistureIndex(RawOrMapped)
     case directShift24Hour(Variable)
+    /// A calculation that depends on coordinates or elevation. The same mapping is used for many locations.
+    case located((any GenericReaderBaseProtocol) -> DerivedMapping)
     /// Analytical extrema over each backwards-looking output interval.
     case hermiteIntervalExtrema(Variable, minimum: Bool)
     /// Read additional samples before the requested range and return a trailing mean aligned to the request.
@@ -105,27 +107,32 @@ indirect enum DerivedMapping<Variable>: GenericVariableMixable {
         })
     }
     
-    /// Optionally rotate grid-relative wind direction to true north using an angle in degrees.
+    /// Optionally rotate grid-relative wind direction to true north using the angle in degrees at the location of the reader.
     /// Swap legacy storage labels before calculating direction when `swapUVComponents` is set.
-    static func windDirection(u: Variable?, v: Variable?, trueNorth: Float? = nil, swapUVComponents: Bool = false) -> Self? {
+    static func windDirection(u: Variable?, v: Variable?, trueNorth: ((any GenericReaderBaseProtocol) -> Float)? = nil, swapUVComponents: Bool = false) -> Self? {
         guard let u, let v else {
             return nil
         }
         return windDirection(u: RawOrMapped.raw(u), v: RawOrMapped.raw(v), trueNorth: trueNorth, swapUVComponents: swapUVComponents)
     }
 
-    static func windDirection(u: RawOrMapped?, v: RawOrMapped?, trueNorth: Float? = nil, swapUVComponents: Bool = false) -> Self? {
+    static func windDirection(u: RawOrMapped?, v: RawOrMapped?, trueNorth: ((any GenericReaderBaseProtocol) -> Float)? = nil, swapUVComponents: Bool = false) -> Self? {
         guard let u, let v else {
             return nil
         }
-        return .two(swapUVComponents ? v : u, swapUVComponents ? u : v, {u, v, _ in
-            var direction = Meteorology.windirectionFast(u: u.data, v: v.data)
-            if let trueNorth {
-                // Correct for true north in HRRR and NAM
-                direction = direction.map { ($0 - trueNorth + 360).truncatingRemainder(dividingBy: 360) }
-            }
-            return DataAndUnit(direction, .degreeDirection)
+        let direction = Self.two(swapUVComponents ? v : u, swapUVComponents ? u : v, {u, v, _ in
+            return DataAndUnit(Meteorology.windirectionFast(u: u.data, v: v.data), .degreeDirection)
         })
+        guard let trueNorth else {
+            return direction
+        }
+        // Correct for true north in HRRR and NAM
+        return .located { reader in
+            let trueNorth = trueNorth(reader)
+            return .one(.mapped(direction)) { direction, _ in
+                return DataAndUnit(direction.data.map { ($0 - trueNorth + 360).truncatingRemainder(dividingBy: 360) }, direction.unit)
+            }
+        }
     }
 
     static func oceanCurrentDirection(u: Variable?, v: Variable?) -> Self? {
@@ -289,6 +296,8 @@ extension GenericDeriverProtocol {
             return DataAndUnit(type.calculateSoilMoistureIndex(moisture.data), .fraction)
         case .direct(let variable):
             return try await reader.get(variable: variable, time: time)
+        case .located(let mapping):
+            return try await get(variable: mapping(reader), time: time)
         case .directShift24Hour(let variable):
             return try await reader.get(variable: variable, time: time.with(time: time.time.add(-86400)))
         case .hermiteIntervalExtrema(let variable, let minimum):
@@ -374,6 +383,8 @@ extension GenericDeriverProtocol {
             try await prefetchData(mapping: input, time: time)
         case .direct(let variable):
             try await prefetchData(variable: variable, time: time)
+        case .located(let mapping):
+            try await prefetchData(variable: mapping(reader), time: time)
         case .directShift24Hour(let variable):
             try await prefetchData(variable: variable, time: time.with(time: time.time.add(-86400)))
         case .hermiteIntervalExtrema(let variable, _):
@@ -503,6 +514,8 @@ extension GenericDeriverOptionalProtocol {
             return DataAndUnit(type.calculateSoilMoistureIndex(moisture.data), .fraction)
         case .direct(let variable):
             return try await reader.get(variable: variable, time: time)
+        case .located(let mapping):
+            return try await get(variable: mapping(reader), time: time)
         case .directShift24Hour(let variable):
             return try await reader.get(variable: variable, time: time.with(time: time.time.add(-86400)))
         case .hermiteIntervalExtrema(let variable, let minimum):
@@ -607,6 +620,8 @@ extension GenericDeriverOptionalProtocol {
             return try await prefetchData(mapping: input, time: time)
         case .direct(let variable):
             return try await prefetchData(variable: variable, time: time)
+        case .located(let mapping):
+            return try await prefetchData(variable: mapping(reader), time: time)
         case .directShift24Hour(let variable):
             return try await prefetchData(variable: variable, time: time.with(time: time.time.add(-86400)))
         case .hermiteIntervalExtrema(let variable, _):

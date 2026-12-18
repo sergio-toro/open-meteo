@@ -104,4 +104,38 @@ import Testing
         #expect(hash(height) == fieldHash(UkmoHeightVariableType.wind_speed, 100))
         #expect(Set([pressure, IconPressureVariable(variable: .temperature, level: 850)]).count == 1)
     }
+
+    /// HRRR corrects wind for true north. Pressure, radiation and snow depend on coordinates or elevation.
+    @Test(arguments: ["wind_direction_10m", "surface_pressure", "direct_radiation", "rain", "temperature_850hPa"])
+    func sharedMappingsUseTheLocationOfEachReader(name: String) async throws {
+        struct LocationReader: GenericReaderProtocol {
+            let modelLat: Float
+            let modelLon: Float
+            let modelElevation: ElevationOrSea
+            let targetElevation: Float
+            let modelDtSeconds = 3600
+
+            func getStatic(type: ReaderStaticVariable) async throws -> Float? { nil }
+            func prefetchData(variable: HrrrVariable, time: TimerangeDtAndSettings) async throws {}
+            func get(variable: HrrrVariable, time: TimerangeDtAndSettings) async throws -> DataAndUnit {
+                return DataAndUnit([300, 500], .celsius)
+            }
+        }
+        let readers = [
+            LocationReader(modelLat: 40, modelLon: -110, modelElevation: .elevation(1500), targetElevation: 1500),
+            LocationReader(modelLat: 45, modelLon: -80, modelElevation: .elevation(200), targetElevation: 220),
+            LocationReader(modelLat: 45, modelLon: -80, modelElevation: .elevation(200), targetElevation: 900)
+        ]
+        let variable = try #require(ForecastVariable(rawValue: name))
+        let time = TimerangeDt(start: Timestamp(2026, 6, 26, 18), nTime: 2, dtSeconds: 3600).toSettings()
+        var options = try GenericReaderOptions()
+        options.shared = SharedReaderState()
+        for reader in readers {
+            let separate = VariableHourlyDeriver(reader: reader, options: try GenericReaderOptions(), domainRegistry: .ncep_hrrr_conus)
+            let shared = VariableHourlyDeriver(reader: reader, options: options, domainRegistry: .ncep_hrrr_conus)
+            let expected = try #require(await separate.get(variable: variable, time: time))
+            let result = try #require(await shared.get(variable: variable, time: time))
+            #expect(result.data == expected.data)
+        }
+    }
 }
