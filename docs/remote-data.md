@@ -65,6 +65,12 @@ Inventory preloading is optional. It is skipped when estimated queue occupancy a
 
 The concurrent-fetch, pending-fetch, and HTTP-connection limits must be positive integers. The preload minimum access count must be between `0` and `32767`, matching the 15-bit counter (bit 0 is reserved for the modification flag). The preload maximum age, deadline offset, and location look-ahead must be non-negative integers and may be zero. Set the maximum age to `0` to disable inventory preloading.
 
+## Response Streaming
+
+| Environment variable | Description | Default |
+|---|---|---|
+| `HTTP_FLUSH_SIZE` | Response buffer flush threshold in bytes (`1024`–`1048576`). Larger values (`65536`, 64 KB) cut CPU for large multi-location responses at the cost of a few ms more time to first byte. | `16384` (16 KB) |
+
 ## Multiple Endpoints
 
 Multiple endpoints can be separated by commas in `REMOTE_DATA_DIRECTORY`:

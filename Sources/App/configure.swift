@@ -4,8 +4,8 @@ import Synchronization
 @_exported import OmTime
 import OmFileIO
 
-/// Application environment settings. Remote backend, cache, and prefetch configuration
-/// is documented in `docs/remote-data.md` at the repository root.
+/// Application environment settings. Remote backend, cache, prefetch, and response streaming
+/// configuration is documented in `docs/remote-data.md` at the repository root.
 enum OpenMeteo {
     static let remotePressureLevelsOnly = Environment.get("REMOTE_PRESSURE_LEVELS_ONLY") == "true"
 
@@ -148,6 +148,15 @@ enum OpenMeteo {
     /// Maximum number of locations for multi point requests
     static let numberOfLocationsMaximum: Int = {
         return (Environment.get("LOCATIONS_LIMIT").map(Int.init) ?? 1000) ?? 1000
+    }()
+
+    /// Number of buffered bytes before flushing streamed HTTP responses. Defaults to 16 KB (clamped to 1 KB–1 MB).
+    static let httpFlushSize: Int = {
+        let defaultSize = 16 * 1024
+        guard let raw = Environment.get("HTTP_FLUSH_SIZE"), let value = Int(raw), value > 0 else {
+            return defaultSize
+        }
+        return min(max(value, 1024), 1024 * 1024)
     }()
     
     /// Cache all data access using spare files in this directory
@@ -301,6 +310,8 @@ public func configure(_ app: Application) throws {
     if let defaultMaxBodySize = Environment.get("MAX_BODY_SIZE") {
         app.routes.defaultMaxBodySize = ByteCount(stringLiteral: defaultMaxBodySize)
     }
+
+    _ = OpenMeteo.httpFlushSize
 
     // app.logger.logLevel = .debug
 
