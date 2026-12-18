@@ -208,8 +208,8 @@ struct GenericReader<Domain: GenericDomain, Variable: GenericVariable>: GenericR
         try await omFileSplitter.willNeed(variable: variable.omFileName.file, location: position..<position + 1, level: time.ensembleMemberLevel, time: time.with(time: timeRead), run: run, shared: shared)
     }
 
-    /// Read
-    private func readRaw(variable: Variable, time: TimerangeDtAndSettings) async throws -> [Float] {
+    /// Read. Returns nil if the domain does not store the variable.
+    private func readRaw(variable: Variable, time: TimerangeDtAndSettings) async throws -> [Float]? {
         return try await omFileSplitter.read(variable: variable, location: position..<position + 1, level: time.ensembleMemberLevel, time: time, run: run, shared: shared)
     }
     
@@ -228,13 +228,20 @@ struct GenericReader<Domain: GenericDomain, Variable: GenericVariable>: GenericR
         return DataAndUnit(data, unit)
     }
 
+    /// Mixed models often do not store a variable. Interpolation and aggregation would only return NaN again.
+    private func missingData(variable: Variable, time: TimerangeDtAndSettings) -> DataAndUnit {
+        return DataAndUnit(Array(repeating: .nan, count: time.time.count), variable.unit == .pascal ? .hectopascal : variable.unit)
+    }
+
     /// Read data and interpolate if required
     func readAndInterpolate(variable: Variable, time: TimerangeDtAndSettings) async throws -> DataAndUnit {
         guard variable.supportsTimeRange(time.time) else {
             return DataAndUnit(Array(repeating: .nan, count: time.time.count), variable.unit)
         }
         if time.dtSeconds == domain.dtSeconds {
-            let data = try await readRaw(variable: variable, time: time)
+            guard let data = try await readRaw(variable: variable, time: time) else {
+                return missingData(variable: variable, time: time)
+            }
             return scale(data: data, isElevationCorrectable: variable.isElevationCorrectable, unit: variable.unit)
         }
         let interpolationType = variable.interpolation
@@ -242,14 +249,18 @@ struct GenericReader<Domain: GenericDomain, Variable: GenericVariable>: GenericR
         if time.dtSeconds > domain.dtSeconds {
             // Aggregate data
             let timeRead = time.time.forAggregationTo(modelDt: domain.dtSeconds, interpolation: interpolationType)
-            let data = try await readRaw(variable: variable, time: time.with(time: timeRead))
+            guard let data = try await readRaw(variable: variable, time: time.with(time: timeRead)) else {
+                return missingData(variable: variable, time: time)
+            }
             let aggregated = data.aggregate(type: interpolationType, timeOld: timeRead, timeNew: time.time)
             return scale(data: aggregated, isElevationCorrectable: variable.isElevationCorrectable, unit: variable.unit)
         }
 
         // Interpolate data
         let timeLow = time.time.forInterpolationTo(modelDt: domain.dtSeconds, interpolation: interpolationType)
-        let data = try await readRaw(variable: variable, time: time.with(time: timeLow))
+        guard let data = try await readRaw(variable: variable, time: time.with(time: timeLow)) else {
+            return missingData(variable: variable, time: time)
+        }
         let interpolated = data.interpolate(type: interpolationType, timeOld: timeLow, timeNew: time.time, latitude: modelLat, longitude: modelLon, scalefactor: variable.scalefactor)
         return scale(data: interpolated, isElevationCorrectable: variable.isElevationCorrectable, unit: variable.unit)
     }

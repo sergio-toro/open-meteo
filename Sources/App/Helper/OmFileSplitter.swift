@@ -179,11 +179,12 @@ struct OmFileSplitter {
     }
 
     func read2D<Variable: GenericVariable>(variable: Variable, location: Range<Int>, level: Int, time: TimerangeDtAndSettings, run: IsoDateTime? = nil) async throws -> Array2DFastTime {
-        let data = try await read(variable: variable, location: location, level: level, time: time, run: run)
+        let data = try await read(variable: variable, location: location, level: level, time: time, run: run) ?? [Float](repeating: .nan, count: location.count * time.time.count)
         return Array2DFastTime(data: data, nLocations: location.count, nTime: time.time.count)
     }
 
-    func read<Variable: GenericVariable>(variable: Variable, location: Range<Int>, level: Int, time: TimerangeDtAndSettings, run: IsoDateTime? = nil, shared: SharedReaderState? = nil) async throws -> [Float] {
+    /// Returns nil if the domain does not store the variable.
+    func read<Variable: GenericVariable>(variable: Variable, location: Range<Int>, level: Int, time: TimerangeDtAndSettings, run: IsoDateTime? = nil, shared: SharedReaderState? = nil) async throws -> [Float]? {
         let indexTime = time.time.toIndexTime()
         let nTime = indexTime.count
         var start = indexTime.lowerBound
@@ -244,7 +245,7 @@ struct OmFileSplitter {
         }
 
         guard let directory = try await seriesDirectory(variable: variable.omFileName.file, time: time, shared: shared) else {
-            return out
+            return nil
         }
 
         if let masterTimeRange {
