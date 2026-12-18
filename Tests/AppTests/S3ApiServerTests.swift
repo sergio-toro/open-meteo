@@ -394,7 +394,7 @@ struct LocalFileFallbackTests {
 
     private struct TestPayload: OmFilePayload {
         let source: String
-        init(fd: FileHandle) async throws { source = "local" }
+        init(fd: FileHandle) async throws { source = String(decoding: try fd.readToEnd() ?? Data(), as: UTF8.self) }
         init(file: OmHttpReaderBackend) async throws { source = "remote" }
         func cachedOnly() async throws -> Self { self }
         func updateMetaData(file: OmHttpReaderBackend) async throws -> Self { self }
@@ -438,6 +438,32 @@ struct LocalFileFallbackTests {
         default: result = try await series.withRolling(payloadType: Key.self, fn: read)
         }
         #expect(result == "remote")
+    }
+
+    @Test func seriesReopensFileReplacedTwice() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let path = url.appendingPathComponent("chunk_1.om")
+        try Data("first".utf8).write(to: path)
+        let local = try OmFileSystemLocal.Directory(path: url.path)
+        await local.updateIfRequired()
+        let series = await makeSeries(local: local, remoteNames: [])
+        var replaced = Set<String>()
+        for content in ["first", "second", "third"] {
+            try Data(content.utf8).write(to: path, options: .atomic)
+            // The second read uses the file opened by the first one.
+            for _ in 0..<2 {
+                let source = try await series.withChunk(index: 1, payloadType: Key.self) { payload in
+                    if replaced.contains(payload.source) {
+                        throw OmFileFormatSwiftError.cannotReadFile(errno: ESTALE, error: "File was replaced")
+                    }
+                    return payload.source
+                }
+                #expect(source == content)
+            }
+            replaced.insert(content)
+        }
     }
 
     @Test func seriesPreservesLocalResultsAndChunkBoundary() async throws {

@@ -74,8 +74,15 @@ struct OmFileSplitter {
         return (y, x)
     }
 
+    private func seriesDirectory(variable: String, time: TimerangeDtAndSettings, shared: SharedReaderState?) async throws -> OmFileSystemManager.SeriesDirectory? {
+        guard let shared else {
+            return try await OmFileSystemManager.instance.getSeriesDirectory(domain: domain, variable: variable, ensembleMember: time.ensembleMember, previousDay: time.previousDay)
+        }
+        return try await shared.seriesDirectory(domain: domain, variable: variable, time: time)
+    }
+
     /// Prefetch all required data into memory
-    func willNeed(variable: String, location: Range<Int>, level: Int, time: TimerangeDtAndSettings, run: IsoDateTime? = nil) async throws {
+    func willNeed(variable: String, location: Range<Int>, level: Int, time: TimerangeDtAndSettings, run: IsoDateTime? = nil, shared: SharedReaderState? = nil) async throws {
         // TODO: maybe we can keep the file handles better in scope
         let indexTime = time.time.toIndexTime()
         let nTime = indexTime.count
@@ -105,7 +112,7 @@ struct OmFileSplitter {
         }
 
 
-        guard let directory = try await OmFileSystemManager.instance.getSeriesDirectory(domain: domain, variable: variable, ensembleMember: time.ensembleMember, previousDay: time.previousDay) else {
+        guard let directory = try await seriesDirectory(variable: variable, time: time, shared: shared) else {
             return
         }
 
@@ -176,7 +183,7 @@ struct OmFileSplitter {
         return Array2DFastTime(data: data, nLocations: location.count, nTime: time.time.count)
     }
 
-    func read<Variable: GenericVariable>(variable: Variable, location: Range<Int>, level: Int, time: TimerangeDtAndSettings, run: IsoDateTime? = nil) async throws -> [Float] {
+    func read<Variable: GenericVariable>(variable: Variable, location: Range<Int>, level: Int, time: TimerangeDtAndSettings, run: IsoDateTime? = nil, shared: SharedReaderState? = nil) async throws -> [Float] {
         let indexTime = time.time.toIndexTime()
         let nTime = indexTime.count
         var start = indexTime.lowerBound
@@ -236,7 +243,7 @@ struct OmFileSplitter {
             return out
         }
 
-        guard let directory = try await OmFileSystemManager.instance.getSeriesDirectory(domain: domain, variable: variable.omFileName.file, ensembleMember: time.ensembleMember, previousDay: time.previousDay) else {
+        guard let directory = try await seriesDirectory(variable: variable.omFileName.file, time: time, shared: shared) else {
             return out
         }
 
