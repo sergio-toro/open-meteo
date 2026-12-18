@@ -1,3 +1,5 @@
+import Foundation
+
 /// Decoded time series of neighbouring grid cells, shared by the locations of one API request.
 ///
 /// Time-series files compress neighbouring cells of a grid row into one chunk. Without sharing, nearby locations decode the same chunk again.
@@ -12,7 +14,7 @@ final class DecodedChunks {
     }
 
     /// Limits memory to 64 MB per request
-    private static let maximumValues = 64 * 1024 * 1024 / MemoryLayout<Float>.stride
+    private static let maximumValues = (ProcessInfo.processInfo.environment["DECODED_MB"].flatMap(Int.init) ?? 64) * 1024 * 1024 / MemoryLayout<Float>.stride
 
     private var chunks = [Key: [Float]]()
     private var values = 0
