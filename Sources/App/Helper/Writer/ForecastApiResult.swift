@@ -397,7 +397,7 @@ struct BufferAndAsyncWriter{
     /// Every flush suspends the generating task until the event loop accepted the chunk. With a few KB, multi-location
     /// responses paid one round trip to the event loop per location. 16 KB keeps the buffer small enough for the
     /// CPU cache while reducing the number of flushes by more than 5x.
-    @usableFromInline static let flushThreshold = 16 * 1024
+    @usableFromInline static let flushThreshold = 64 * 1024
 
     @inlinable init(writer: any AsyncBodyStreamWriter) {
         self.writer = writer
