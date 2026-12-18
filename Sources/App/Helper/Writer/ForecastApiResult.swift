@@ -522,7 +522,7 @@ struct BufferAndAsyncWriter {
 
     @inlinable init(writer: any AsyncBodyStreamWriter) {
         self.writer = writer
-        self.syncWriter = writer as? any BodyStreamWriter
+        self.syncWriter = nil
         self.buffer = ByteBufferAllocator().buffer(capacity: 4 * 1024)
     }
 
