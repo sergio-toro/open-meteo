@@ -78,4 +78,30 @@ import Testing
             #expect(copy.hashValue == key.hashValue)
         }
     }
+
+    @Test func levelVariablesCompareAndHashStoredFields() {
+        func hash<T: Hashable>(_ value: T) -> Int {
+            var hasher = Hasher()
+            value.hash(into: &hasher)
+            return hasher.finalize()
+        }
+        func fieldHash<T: Hashable>(_ variable: T, _ level: Int) -> Int {
+            var hasher = Hasher()
+            hasher.combine(variable)
+            hasher.combine(level)
+            return hasher.finalize()
+        }
+        let pressure = IconPressureVariable(variable: .temperature, level: 850)
+        #expect(pressure == IconPressureVariable(rawValue: "temperature_850hPa"))
+        #expect(pressure != IconPressureVariable(variable: .temperature, level: 800))
+        #expect(pressure != IconPressureVariable(variable: .relative_humidity, level: 850))
+        // Hashing the fields instead of the formatted `rawValue` proves that the field-based witness is used
+        #expect(hash(pressure) == fieldHash(IconPressureVariableType.temperature, 850))
+
+        let height = UkmoHeightVariable(variable: .wind_speed, level: 100)
+        #expect(height == UkmoHeightVariable(rawValue: "wind_speed_100m"))
+        #expect(height != UkmoHeightVariable(variable: .wind_speed, level: 200))
+        #expect(hash(height) == fieldHash(UkmoHeightVariableType.wind_speed, 100))
+        #expect(Set([pressure, IconPressureVariable(variable: .temperature, level: 850)]).count == 1)
+    }
 }

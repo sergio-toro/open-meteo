@@ -56,6 +56,18 @@ extension PressureVariableRespresentable {
     }
 }
 
+extension PressureVariableRespresentable where Self: Hashable, Variable: Hashable {
+    /// Compare the stored fields. The default implementation of `RawRepresentable` formats `rawValue` on every comparison.
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        return lhs.level == rhs.level && lhs.variable == rhs.variable
+    }
+
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(variable)
+        hasher.combine(level)
+    }
+}
+
 /// Represent a variable combined with a pressure level and helps decoding it
 protocol HeightVariableRespresentable: RawRepresentable
 where RawValue == String, Variable.RawValue == String {
@@ -118,6 +130,18 @@ extension HeightVariableRespresentable {
     func encode(to encoder: Encoder) throws {
         var e = encoder.singleValueContainer()
         try e.encode(rawValue)
+    }
+}
+
+extension HeightVariableRespresentable where Self: Hashable, Variable: Hashable {
+    /// Compare the stored fields. The default implementation of `RawRepresentable` formats `rawValue` on every comparison.
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        return lhs.level == rhs.level && lhs.variable == rhs.variable
+    }
+
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(variable)
+        hasher.combine(level)
     }
 }
 
