@@ -278,7 +278,6 @@ struct ExportCommand: AsyncCommand {
     func generateParquet(application: Application, file: String, domain: MultiDomains, variables: [String], time: TimerangeDt, /*targetGridDomain: TargetGridDomain?,*/ normals: (years: [Int], width: Int)?, rainDayDistribution: DailyNormalsCalculator.RainDayDistribution?, latitudeBounds: ClosedRange<Float>?, longitudeBounds: ClosedRange<Float>?, onlySeaAroundSearchRadius: Int?, concurrent: Int, concurrentChunksLength: Int, onlyFullBoundingBox: Bool) async throws {
         #if ENABLE_PARQUET
         let logger = application.logger
-        let options = try GenericReaderOptions()
         
         let variables = variables.map {
             guard let variable = ForecastVariable(rawValue: $0) else {
@@ -388,7 +387,7 @@ struct ExportCommand: AsyncCommand {
                     return try await points.asyncMap { (gridpoint, elevation) in
                         let coords = grid.getCoordinates(gridpoint: gridpoint)
                         // Read data
-                        guard let reader = try await domain.getReaders(gridpoint: gridpoint, options: options).hourly else {
+                        guard let reader = try await domain.getReaders(gridpoint: gridpoint, options: GenericReaderOptions()).hourly else {
                             fatalError("Could not get reader for domain \(domain)")
                         }
                         let rows = try await variables.asyncMap { variable in
@@ -467,7 +466,7 @@ struct ExportCommand: AsyncCommand {
                 return try await points.asyncMap { (gridpoint, elevation) in
                     let coords = grid.getCoordinates(gridpoint: gridpoint)
                     // Read data
-                    guard let reader = try await domain.getReaders(gridpoint: gridpoint, options: options).hourly else {
+                    guard let reader = try await domain.getReaders(gridpoint: gridpoint, options: GenericReaderOptions()).hourly else {
                         fatalError("Could not create reader for domain \(domain)")
                     }
                     let rows = try await variables.asyncMap { variable in

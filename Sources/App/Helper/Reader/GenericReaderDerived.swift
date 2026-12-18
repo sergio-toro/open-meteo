@@ -26,6 +26,9 @@ struct GenericReaderOptions {
     /// Run selected before reader construction (including an automatically resolved latest run).
     var run: IsoDateTime?
 
+    /// Set by the API controller. Not `Sendable`, so readers of concurrent tasks cannot share it.
+    var shared: SharedReaderState?
+
     func validateRun(domain: any GenericDomain) async throws {
         guard let run else { return }
         guard try await domain.isRunAvailable(run: run.toTimestamp()) else {
