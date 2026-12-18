@@ -22,6 +22,22 @@ extension AsyncBodyStreamWriter {
             try await write(.error(error))
         }
     }
+
+    /// Run a streaming body with a double-buffered `BufferAndAsyncWriter`, draining any in-flight
+    /// write before flushing, ending, or sending an error diagnostic.
+    func submit(concurrencySlot: Int?, logger: Logger, _ task: @escaping (inout BufferAndAsyncWriter) async throws -> Void) async throws {
+        try await submit(concurrencySlot: concurrencySlot, logger: logger) {
+            var b = BufferAndAsyncWriter(writer: self)
+            do {
+                try await task(&b)
+            } catch {
+                await b.drainPendingIgnoringErrors()
+                throw error
+            }
+            try await b.flush()
+            try await b.end()
+        }
+    }
 }
 
 extension ForecastapiResult {
@@ -35,8 +51,7 @@ extension ForecastapiResult {
         // First excution outside stream, to capture potential errors better
         // var first = try self.first?()
         let response = Response(body: .init(asyncStream: { writer in
-            try await writer.submit(concurrencySlot: concurrencySlot, logger: logger) {
-                var b = BufferAndAsyncWriter(writer: writer)
+            try await writer.submit(concurrencySlot: concurrencySlot, logger: logger) { b in
                 /// For multiple locations, create an array of results
                 let isMultiPoint = results.count > 1
                 if isMultiPoint {
@@ -59,8 +74,6 @@ extension ForecastapiResult {
                 if isMultiPoint {
                     b.buffer.writeString("]")
                 }
-                try await b.flush()
-                try await b.end()
             }
         }))
         response.headers.replaceOrAdd(name: .contentType, value: "application/json; charset=utf-8")

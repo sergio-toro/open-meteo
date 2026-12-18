@@ -876,4 +876,303 @@ struct DummyDataProvider: ModelFlatbufferSerialisable {
 
         #expect(zip.readData(length: zip.writerIndex)!.sha256 == "443f2602754152053754ff14b49218858bd555e74b5d8dc8d5e16fc85c7cdcce")
     }
+
+    private final class GatedEventLoopWriter: BodyStreamWriter, AsyncBodyStreamWriter, @unchecked Sendable {
+        let eventLoop: EventLoop
+        private let state = Mutex<(
+            events: [String],
+            holdBufferCount: Int,
+            heldPromises: [EventLoopPromise<Void>],
+            heldBuffers: [ByteBuffer],
+            failFirstBuffer: Bool
+        )>(([], 0, [], [], false))
+
+        init(eventLoop: EventLoop, holdFirstBuffers: Int = 0, failFirstBuffer: Bool = false) {
+            self.eventLoop = eventLoop
+            self.state.withLock {
+                $0.holdBufferCount = holdFirstBuffers
+                $0.failFirstBuffer = failFirstBuffer
+            }
+        }
+
+        func write(_ result: BodyStreamResult, promise: EventLoopPromise<Void>?) {
+            switch result {
+            case .buffer(let buffer):
+                let held = state.withLock { s -> Bool in
+                    if s.holdBufferCount > 0 {
+                        s.holdBufferCount -= 1
+                        s.heldBuffers.append(buffer)
+                        if let promise { s.heldPromises.append(promise) }
+                        return true
+                    }
+                    s.events.append("buf:\(buffer.readableBytes):\(String(buffer: buffer).prefix(1))")
+                    return false
+                }
+                if !held {
+                    let shouldFail = state.withLock { s -> Bool in
+                        if s.failFirstBuffer {
+                            s.failFirstBuffer = false
+                            return true
+                        }
+                        return false
+                    }
+                    if shouldFail {
+                        promise?.fail(StreamFailure.bufferWrite)
+                    } else {
+                        promise?.succeed()
+                    }
+                }
+            case .end:
+                state.withLock { $0.events.append("end") }
+                promise?.succeed()
+            case .error(let error):
+                state.withLock { $0.events.append("error") }
+                promise?.fail(error)
+            }
+        }
+
+        func write(_ result: BodyStreamResult) async throws {
+            let promise = eventLoop.makePromise(of: Void.self)
+            eventLoop.execute { self.write(result, promise: promise) }
+            try await promise.futureResult.get()
+        }
+
+        func releaseNextHeld(error: Error? = nil) {
+            let item: (EventLoopPromise<Void>, ByteBuffer)? = state.withLock { s in
+                guard !s.heldPromises.isEmpty else { return nil }
+                let p = s.heldPromises.removeFirst()
+                let b = s.heldBuffers.removeFirst()
+                // Read buffer contents ONLY when released — catches any in-flight mutation!
+                s.events.append("buf:\(b.readableBytes):\(String(buffer: b).prefix(1)):\(String(buffer: b).suffix(1))")
+                return (p, b)
+            }
+            if let (p, _) = item {
+                eventLoop.execute {
+                    if let error {
+                        p.fail(error)
+                    } else {
+                        p.succeed()
+                    }
+                }
+            }
+        }
+
+        var heldCount: Int {
+            state.withLock { $0.heldPromises.count }
+        }
+
+        var events: [String] {
+            state.withLock { $0.events }
+        }
+    }
+
+    private actor GatedAsyncWriter: AsyncBodyStreamWriter {
+        var events: [String] = []
+        var holdBufferCount: Int
+        var heldContinuations: [(CheckedContinuation<Void, Error>, ByteBuffer)] = []
+        var failFirstBuffer: Bool
+
+        init(holdFirstBuffers: Int = 0, failFirstBuffer: Bool = false) {
+            self.holdBufferCount = holdFirstBuffers
+            self.failFirstBuffer = failFirstBuffer
+        }
+
+        func write(_ result: BodyStreamResult) async throws {
+            switch result {
+            case .buffer(let buffer):
+                if holdBufferCount > 0 {
+                    holdBufferCount -= 1
+                    try await withTaskCancellationHandler {
+                        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                            if Task.isCancelled {
+                                cont.resume(throwing: CancellationError())
+                            } else {
+                                heldContinuations.append((cont, buffer))
+                            }
+                        }
+                    } onCancel: {
+                        Task { await self.cancelHeld() }
+                    }
+                    return
+                }
+                events.append("buf:\(buffer.readableBytes):\(String(buffer: buffer).prefix(1))")
+                if failFirstBuffer {
+                    failFirstBuffer = false
+                    throw StreamFailure.bufferWrite
+                }
+            case .end:
+                events.append("end")
+            case .error(let error):
+                events.append("error")
+                throw error
+            }
+        }
+
+        private func cancelHeld() {
+            while !heldContinuations.isEmpty {
+                let (cont, _) = heldContinuations.removeFirst()
+                cont.resume(throwing: CancellationError())
+            }
+        }
+
+        func releaseNextHeld(error: Error? = nil) {
+            guard !heldContinuations.isEmpty else { return }
+            let (cont, buf) = heldContinuations.removeFirst()
+            events.append("buf:\(buf.readableBytes):\(String(buffer: buf).prefix(1)):\(String(buffer: buf).suffix(1))")
+            if let error {
+                cont.resume(throwing: error)
+            } else {
+                cont.resume()
+            }
+        }
+
+        func heldCount() -> Int {
+            heldContinuations.count
+        }
+    }
+
+    @Test(arguments: [true, false])
+    func pipelinedBufferWriterOverlapsAndPreservesChunks(useEventLoopWriter: Bool) async throws {
+        try await withApp { app in
+            let chunkSize = BufferAndAsyncWriter.flushThreshold + 16
+            let elWriter = GatedEventLoopWriter(eventLoop: app.eventLoopGroup.next(), holdFirstBuffers: 1)
+            let asyncWriter = GatedAsyncWriter(holdFirstBuffers: 1)
+            let writer: any AsyncBodyStreamWriter = useEventLoopWriter ? elWriter : asyncWriter
+
+            var b = BufferAndAsyncWriter(writer: writer)
+            b.buffer.writeString(String(repeating: "A", count: chunkSize))
+            // Must return immediately without waiting for chunk 1 to complete.
+            try await b.flushIfRequired()
+
+            // Wait briefly for the background send to reach the writer and block on the gate.
+            for _ in 0..<200 {
+                let held = useEventLoopWriter ? elWriter.heldCount : await asyncWriter.heldCount()
+                if held == 1 { break }
+                try await Task.sleep(for: .milliseconds(1))
+            }
+            #expect((useEventLoopWriter ? elWriter.heldCount : await asyncWriter.heldCount()) == 1)
+
+            // Overwrite b.buffer with 'B' while chunk 1 ('A') is STILL held in flight!
+            b.buffer.writeString(String(repeating: "B", count: chunkSize))
+
+            // Starting the second flush must wait for chunk 1, then release chunk 1 concurrently.
+            let releaseTask = Task {
+                try await Task.sleep(for: .milliseconds(10))
+                if useEventLoopWriter {
+                    elWriter.releaseNextHeld()
+                } else {
+                    await asyncWriter.releaseNextHeld()
+                }
+            }
+            try await b.flushIfRequired()
+            try await releaseTask.value
+
+            b.buffer.writeString("CCC")
+            try await b.flush()
+            try await b.end()
+
+            let events = useEventLoopWriter ? elWriter.events : await asyncWriter.events
+            #expect(events == [
+                "buf:\(chunkSize):A:A",
+                "buf:\(chunkSize):B",
+                "buf:3:C",
+                "end"
+            ])
+        }
+    }
+
+    @Test(arguments: [true, false])
+    func pipelinedBufferWriterPropagatesPreviousSendError(useEventLoopWriter: Bool) async throws {
+        try await withApp { app in
+            let chunkSize = BufferAndAsyncWriter.flushThreshold + 16
+            let elWriter = GatedEventLoopWriter(eventLoop: app.eventLoopGroup.next(), failFirstBuffer: true)
+            let asyncWriter = GatedAsyncWriter(failFirstBuffer: true)
+            let writer: any AsyncBodyStreamWriter = useEventLoopWriter ? elWriter : asyncWriter
+
+            var b = BufferAndAsyncWriter(writer: writer)
+            b.buffer.writeString(String(repeating: "A", count: chunkSize))
+            try await b.flushIfRequired()
+
+            // Even with no remaining bytes, flush() must await and propagate chunk 1's error.
+            await #expect(throws: StreamFailure.bufferWrite) {
+                try await b.flush()
+            }
+        }
+    }
+
+    @Test(arguments: [true, false])
+    func pipelinedBufferWriterDrainsBeforeReportingUpstreamError(useEventLoopWriter: Bool) async throws {
+        try await withApp { app in
+            let chunkSize = BufferAndAsyncWriter.flushThreshold + 16
+            let elWriter = GatedEventLoopWriter(eventLoop: app.eventLoopGroup.next(), holdFirstBuffers: 1)
+            let asyncWriter = GatedAsyncWriter(holdFirstBuffers: 1)
+            let writer: any AsyncBodyStreamWriter = useEventLoopWriter ? elWriter : asyncWriter
+
+            let releaseTask = Task {
+                for _ in 0..<200 {
+                    let held = useEventLoopWriter ? elWriter.heldCount : await asyncWriter.heldCount()
+                    if held == 1 { break }
+                    try await Task.sleep(for: .milliseconds(1))
+                }
+                try await Task.sleep(for: .milliseconds(10))
+                if useEventLoopWriter {
+                    elWriter.releaseNextHeld()
+                } else {
+                    await asyncWriter.releaseNextHeld()
+                }
+            }
+
+            await #expect(throws: StreamFailure.dataRead) {
+                try await writer.submit(concurrencySlot: nil, logger: Logger(label: "OutputformatTests")) { b in
+                    b.buffer.writeString(String(repeating: "A", count: chunkSize))
+                    try await b.flushIfRequired()
+                    throw StreamFailure.dataRead
+                }
+            }
+            try await releaseTask.value
+
+            let events = useEventLoopWriter ? elWriter.events : await asyncWriter.events
+            // Chunk 1 must complete BEFORE the diagnostic buffer and `.error`.
+            #expect(events.count == 3)
+            #expect(events[0] == "buf:\(chunkSize):A:A")
+            #expect(events[2] == "error")
+        }
+    }
+
+    @Test(arguments: [true, false])
+    func pipelinedBufferWriterCancelsWaitingFlush(useEventLoopWriter: Bool) async throws {
+        try await withApp { app in
+            let chunkSize = BufferAndAsyncWriter.flushThreshold + 16
+            let elWriter = GatedEventLoopWriter(eventLoop: app.eventLoopGroup.next(), holdFirstBuffers: 1)
+            let asyncWriter = GatedAsyncWriter(holdFirstBuffers: 1)
+            let writer: any AsyncBodyStreamWriter = useEventLoopWriter ? elWriter : asyncWriter
+
+            let task = Task {
+                var b = BufferAndAsyncWriter(writer: writer)
+                b.buffer.writeString(String(repeating: "A", count: chunkSize))
+                try await b.flushIfRequired()
+                b.buffer.writeString(String(repeating: "B", count: chunkSize))
+                try await b.flushIfRequired()
+            }
+
+            for _ in 0..<200 {
+                let held = useEventLoopWriter ? elWriter.heldCount : await asyncWriter.heldCount()
+                if held == 1 { break }
+                try await Task.sleep(for: .milliseconds(1))
+            }
+            try await Task.sleep(for: .milliseconds(10))
+            task.cancel()
+
+            await #expect(throws: CancellationError.self) {
+                try await task.value
+            }
+
+            // Release the held write so the EventLoop / continuation cleans up without leaking.
+            if useEventLoopWriter {
+                elWriter.releaseNextHeld()
+            } else {
+                await asyncWriter.releaseNextHeld()
+            }
+        }
+    }
 }
