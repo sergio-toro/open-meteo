@@ -15,6 +15,8 @@ final class SharedReaderState {
         let previousDay: Int
     }
 
+    let decodedChunks = DecodedChunks()
+
     private var hourlyMappings = [MappingKey: AnyObject]()
 
     private var seriesDirectories = [SeriesKey: OmFileSystemManager.SeriesDirectory?]()

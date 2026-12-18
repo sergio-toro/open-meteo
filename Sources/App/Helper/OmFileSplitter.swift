@@ -303,7 +303,7 @@ struct OmFileSplitter {
                 continue
             }
             try await directory.withChunk(index: timeChunk, payloadType: OmFileType.self) { omFile in
-                try await omFile.reader.read3D(into: &out, ny: ny, nx: nx, nTime: nTime, nMembers: nMembers, location: location, level: level, timeOffsets: (offsets.file, offsets.array.add(delta)))
+                try await omFile.reader.read3D(into: &out, ny: ny, nx: nx, nTime: nTime, nMembers: nMembers, location: location, level: level, timeOffsets: (offsets.file, offsets.array.add(delta)), decoded: shared.map { ($0.decodedChunks, directory, timeChunk) })
             }
         }
         return out
@@ -691,8 +691,9 @@ extension Range where Bound == Int {
 extension OmFileReaderArrayProtocol where OmType == Float {
     /// Read data from file. Switch between old legacy files and new multi dimensional files.
     /// Note: `nTime` is the output array nTime. It is not the file nTime!
+    /// `decoded` shares chunks of the file `timeChunk` in `directory` with other locations of the same request.
     /// TODO: nMembers variable is wrong if called via API controller. Aways 1
-    func read3D(into: inout [Float], ny: Int, nx: Int, nTime: Int, nMembers: Int, location: Range<Int>, level: Int, timeOffsets: (file: CountableRange<Int>, array: CountableRange<Int>)) async throws {
+    func read3D(into: inout [Float], ny: Int, nx: Int, nTime: Int, nMembers: Int, location: Range<Int>, level: Int, timeOffsets: (file: CountableRange<Int>, array: CountableRange<Int>), decoded: (chunks: DecodedChunks, directory: OmFileSystemManager.SeriesDirectory, timeChunk: Int)? = nil) async throws {
         switch self.getDimensionsCount() {
         case 2:
             let dimensions: InlineArray<2, UInt64> = getDimensionsInline()
@@ -727,8 +728,21 @@ extension OmFileReaderArrayProtocol where OmType == Float {
             let x = UInt64(location.lowerBound % nx) ..< UInt64((location.upperBound - 1) % nx) + 1
             let y = UInt64(location.lowerBound / nx) ..< UInt64(location.lowerBound / nx + 1)
             let fileTime = UInt64(timeOffsets.file.lowerBound) ..< UInt64(timeOffsets.file.upperBound)
-            let range: InlineArray<3, Range<UInt64>> = [y, x, fileTime]
+            var range: InlineArray<3, Range<UInt64>> = [y, x, fileTime]
             do {
+                if let decoded, location.count == 1 {
+                    let chunkDimensions: InlineArray<3, UInt64> = getChunkDimensionsInline()
+                    let xChunk = x.lowerBound / chunkDimensions[1]
+                    let cells = xChunk * chunkDimensions[1] ..< min((xChunk + 1) * chunkDimensions[1], dimensions[1])
+                    range = [y, cells, fileTime]
+                    let key = DecodedChunks.Key(directory: ObjectIdentifier(decoded.directory), timeChunk: decoded.timeChunk, y: y.lowerBound, xChunk: xChunk, fileTime: fileTime)
+                    let data = try await decoded.chunks.get(key) {
+                        try await read(range: range)
+                    }
+                    let start = Int(x.lowerBound - cells.lowerBound) * fileTime.count
+                    into.replaceSubrange(timeOffsets.array, with: data[start ..< start + fileTime.count])
+                    return
+                }
                 try await read(
                     into: &into,
                     range: range,
