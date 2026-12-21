@@ -156,8 +156,7 @@ struct DummyDataProvider: ModelFlatbufferSerialisable {
         let writer = RecordingWriter(failBufferWrite: false)
         let line = String(repeating: "x", count: 1000)
         await #expect(throws: StreamFailure.dataRead) {
-            try await writer.submit(concurrencySlot: nil, logger: Logger(label: "OutputformatTests")) {
-                var b = BufferAndAsyncWriter(writer: writer)
+            try await writer.submit(concurrencySlot: nil, logger: Logger(label: "OutputformatTests")) { b in
                 for _ in 0..<100 {
                     b.buffer.writeString(line)
                     try await b.flushIfRequired()
