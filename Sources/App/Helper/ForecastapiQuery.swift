@@ -1269,13 +1269,11 @@ enum TimeZoneOrAuto: Codable, Equatable {
         guard let commaSeparated = commaSeparatedOptional else {
             return nil
         }
-        return try commaSeparated.flatMap { s in
-            try s.split(separator: ",").map { timezone in
-                if timezone == "auto" {
-                    return .auto
-                }
-                return .timezone(try TimeZone.cachedWithFallback(String(timezone)))
+        return try commaSeparated.mapCommaSeparated { timezone in
+            if timezone == "auto" {
+                return .auto
             }
+            return .timezone(try TimeZone.cachedWithFallback(String(timezone)))
         }
     }
 
