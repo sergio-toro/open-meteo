@@ -62,7 +62,16 @@ indirect enum DerivedMapping<Variable>: GenericVariableMixable {
         }
         let factor = Meteorology.scaleWindFactor(from: levelFrom, to: levelTo)
         return .one(.raw(speed), {speed, _ in
-            return DataAndUnit(speed.data.map{$0*factor}, .metrePerSecond)
+            let n = speed.data.count
+            let out = [Float](unsafeUninitializedCapacity: n) { buf, initializedCount in
+                speed.data.withUnsafeBufferPointer { src in
+                    for i in 0..<n {
+                        buf[i] = src[i] * factor
+                    }
+                }
+                initializedCount = n
+            }
+            return DataAndUnit(out, .metrePerSecond)
         })
     }
     
@@ -78,7 +87,7 @@ indirect enum DerivedMapping<Variable>: GenericVariableMixable {
             return nil
         }
         return .two(u, v, {u, v, _ in
-            return DataAndUnit(zip(u.data, v.data).map(Meteorology.windspeed), .metrePerSecond)
+            return DataAndUnit(Meteorology.windspeed(u: u.data, v: v.data), .metrePerSecond)
         })
     }
     
@@ -108,7 +117,11 @@ indirect enum DerivedMapping<Variable>: GenericVariableMixable {
             var direction = Meteorology.windirectionFast(u: u.data, v: v.data)
             if let trueNorth {
                 // Correct for true north in HRRR and NAM
-                direction = direction.map { ($0 - trueNorth + 360).truncatingRemainder(dividingBy: 360) }
+                direction.withUnsafeMutableBufferPointer { buf in
+                    for i in 0..<buf.count {
+                        buf[i] = (buf[i] - trueNorth + 360).truncatingRemainder(dividingBy: 360)
+                    }
+                }
             }
             return DataAndUnit(direction, .degreeDirection)
         })
@@ -132,12 +145,22 @@ indirect enum DerivedMapping<Variable>: GenericVariableMixable {
             /// https://www.wolframalpha.com/input?i=Simplify%5BSqrt%5BFold%5B%231%2B%232+%26%2CD%5B%5B%2F%2Fmath%3Asqrt%28U*U%2BV*V%29%2F%2F%5D%2C%7B%7B%5B%2F%2Fmath%3AU%2CV%2F%2F%5D%7D%7D%5D%5E2*%7B%5B%2F%2Fmath%3Au%2Cv%2F%2F%5D%7D%5E2%5D%5D%5D
             /// Simplify[Sqrt[Fold[#1+#2 &,D[[//math:sqrt(U*U+V*V)//],{{[//math:U,V//]}}]^2*{[//math:u,v//]}^2]]]
             /// sqrt((u^2 U^2 + v^2 V^2)/(U^2 + V^2))
-            let σr: [Float] = zip(zip(u.data, v.data), zip(σu.data, σv.data)).map { arg -> Float in
-                let ((u, v), (σu, σv)) = arg
-                if (u * u + v * v) == 0 {
-                    return 0
+            let n = Swift.min(Swift.min(u.data.count, v.data.count), Swift.min(σu.data.count, σv.data.count))
+            let σr = [Float](unsafeUninitializedCapacity: n) { out, initializedCount in
+                u.data.withUnsafeBufferPointer { uPtr in
+                    v.data.withUnsafeBufferPointer { vPtr in
+                        σu.data.withUnsafeBufferPointer { suPtr in
+                            σv.data.withUnsafeBufferPointer { svPtr in
+                                for i in 0..<n {
+                                    let ui = uPtr[i], vi = vPtr[i], su = suPtr[i], sv = svPtr[i]
+                                    let denom = ui * ui + vi * vi
+                                    out[i] = denom == 0 ? 0 : sqrt((ui * ui * su * su + vi * vi * sv * sv) / denom)
+                                }
+                            }
+                        }
+                    }
                 }
-                return sqrt((u * u * σu * σu + v * v * σv * σv) / (u * u + v * v))
+                initializedCount = n
             }
             return DataAndUnit(σr, .metrePerSecond)
         })
@@ -151,12 +174,22 @@ indirect enum DerivedMapping<Variable>: GenericVariableMixable {
             /// https://www.wolframalpha.com/input?i=Simplify%5BSqrt%5BFold%5B%231%2B%232+%26%2CD%5B%5B%2F%2Fmath%3Aatan2%28U%2CV%29*180%2FPI+%2B+180%2F%2F%5D%2C%7B%7B%5B%2F%2Fmath%3AU%2CV%2F%2F%5D%7D%7D%5D%5E2*%7B%5B%2F%2Fmath%3Au%2Cv%2F%2F%5D%7D%5E2%5D%5D%5D
             /// Simplify[Sqrt[Fold[#1+#2 &,D[[//math:atan2(U,V)*180/PI + 180//],{{[//math:U,V//]}}]^2*{[//math:u,v//]}^2]]]
             /// (180 sqrt((u^2 V^2 + U^2 v^2)/(U^2 + V^2)^2))/π
-            let σ = zip(zip(u.data, v.data), zip(σu.data, σv.data)).map { arg -> Float in
-                let ((u, v), (σu, σv)) = arg
-                if (u * u + v * v) == 0 {
-                    return 0
+            let n = Swift.min(Swift.min(u.data.count, v.data.count), Swift.min(σu.data.count, σv.data.count))
+            let σ = [Float](unsafeUninitializedCapacity: n) { out, initializedCount in
+                u.data.withUnsafeBufferPointer { uPtr in
+                    v.data.withUnsafeBufferPointer { vPtr in
+                        σu.data.withUnsafeBufferPointer { suPtr in
+                            σv.data.withUnsafeBufferPointer { svPtr in
+                                for i in 0..<n {
+                                    let ui = uPtr[i], vi = vPtr[i], su = suPtr[i], sv = svPtr[i]
+                                    let denom = ui * ui + vi * vi
+                                    out[i] = denom == 0 ? 0 : sqrt((ui * ui * sv * sv + vi * vi * su * su) / (denom * denom)) * 180 / .pi
+                                }
+                            }
+                        }
+                    }
                 }
-                return sqrt((u * u * σv * σv + v * v * σu * σu) / ((u * u + v * v) * (u * u + v * v))) * 180 / .pi
+                initializedCount = n
             }
             return DataAndUnit(σ, .degreeDirection)
         })

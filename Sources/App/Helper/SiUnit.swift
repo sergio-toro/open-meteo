@@ -57,54 +57,80 @@ struct DataAndUnit: Sendable {
     /// Convert a given array to target units
     /// Note: Rounding is now done in the writers
     func convertAndRound<Query: ApiUnitsSelectable>(params: Query) -> DataAndUnit {
-        var data = self.data
-        var unit = self.unit
-
-        let windspeedUnit = params.windspeed_unit ?? params.wind_speed_unit ?? .kmh
-        let temperatureUnit = params.temperature_unit
-        let precipitationUnit = params.precipitation_unit ?? (params.length_unit == .imperial ? .inch : nil)
-        if unit == .celsius && temperatureUnit == .fahrenheit {
-            for i in data.indices {
-                data[i] = (data[i] * 9 / 5) + 32
+        switch self.unit {
+        case .celsius:
+            guard params.temperature_unit == .fahrenheit else {
+                return self
             }
-            unit = .fahrenheit
-        }
-        if unit == .metrePerSecond && windspeedUnit == .kmh {
-            for i in data.indices {
-                data[i] *= 3.6
+            var data = self.data
+            data.withUnsafeMutableBufferPointer { buf in
+                for i in 0..<buf.count {
+                    buf[i] = (buf[i] * 9 / 5) + 32
+                }
             }
-            unit = .kilometresPerHour
-        }
-        if unit == .metrePerSecond && windspeedUnit == .mph {
-            for i in data.indices {
-                data[i] *= 2.237
+            return DataAndUnit(data, .fahrenheit)
+        case .metrePerSecond:
+            let windspeedUnit = params.windspeed_unit ?? params.wind_speed_unit ?? .kmh
+            let factor: Float
+            let targetUnit: SiUnit
+            switch windspeedUnit {
+            case .ms:
+                return self
+            case .kmh:
+                factor = 3.6
+                targetUnit = .kilometresPerHour
+            case .mph:
+                factor = 2.237
+                targetUnit = .milesPerHour
+            case .kn:
+                factor = 1.94384
+                targetUnit = .knots
             }
-            unit = .milesPerHour
-        }
-        if unit == .metrePerSecond && windspeedUnit == .kn {
-            for i in data.indices {
-                data[i] *= 1.94384
+            var data = self.data
+            data.withUnsafeMutableBufferPointer { buf in
+                for i in 0..<buf.count {
+                    buf[i] *= factor
+                }
             }
-            unit = .knots
-        }
-        if unit == .millimetre && precipitationUnit == .inch {
-            for i in data.indices {
-                data[i] /= 25.4
+            return DataAndUnit(data, targetUnit)
+        case .millimetre:
+            let precipitationUnit = params.precipitation_unit ?? (params.length_unit == .imperial ? .inch : nil)
+            guard precipitationUnit == .inch else {
+                return self
             }
-            unit = .inch
-        }
-        if unit == .centimetre && precipitationUnit == .inch {
-            for i in data.indices {
-                data[i] /= 2.54
+            var data = self.data
+            data.withUnsafeMutableBufferPointer { buf in
+                for i in 0..<buf.count {
+                    buf[i] /= 25.4
+                }
             }
-            unit = .inch
-        }
-        if unit == .metre && precipitationUnit == .inch {
-            for i in data.indices {
-                data[i] *= 3.280839895
+            return DataAndUnit(data, .inch)
+        case .centimetre:
+            let precipitationUnit = params.precipitation_unit ?? (params.length_unit == .imperial ? .inch : nil)
+            guard precipitationUnit == .inch else {
+                return self
             }
-            unit = .feet
+            var data = self.data
+            data.withUnsafeMutableBufferPointer { buf in
+                for i in 0..<buf.count {
+                    buf[i] /= 2.54
+                }
+            }
+            return DataAndUnit(data, .inch)
+        case .metre:
+            let precipitationUnit = params.precipitation_unit ?? (params.length_unit == .imperial ? .inch : nil)
+            guard precipitationUnit == .inch else {
+                return self
+            }
+            var data = self.data
+            data.withUnsafeMutableBufferPointer { buf in
+                for i in 0..<buf.count {
+                    buf[i] *= 3.280839895
+                }
+            }
+            return DataAndUnit(data, .feet)
+        default:
+            return self
         }
-        return DataAndUnit(data, unit)
     }
 }

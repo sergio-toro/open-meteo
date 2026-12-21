@@ -1098,7 +1098,16 @@ struct VariableHourlyMappings<Reader: GenericReaderProtocol> {
     }
 
     static func zeroPrecipitationComponent(_ precipitation: DataAndUnit) -> DataAndUnit {
-        return DataAndUnit(precipitation.data.map { $0 * 0 }, precipitation.unit)
+        let n = precipitation.data.count
+        let out = [Float](unsafeUninitializedCapacity: n) { buf, initializedCount in
+            precipitation.data.withUnsafeBufferPointer { src in
+                for i in 0..<n {
+                    buf[i] = src[i] * 0
+                }
+            }
+            initializedCount = n
+        }
+        return DataAndUnit(out, precipitation.unit)
     }
 
     private func shortwaveRadiationInput() -> DerivedMapping<Reader.MixingVar>.RawOrMapped? {
@@ -1108,7 +1117,16 @@ struct VariableHourlyMappings<Reader: GenericReaderProtocol> {
 
         if let scale = compatibility.shortwaveRadiationScale {
             return .mapped(.one(.raw(shortwave)) { shortwave, _ in
-                return DataAndUnit(shortwave.data.map { $0 * scale }, shortwave.unit)
+                let n = shortwave.data.count
+                let out = [Float](unsafeUninitializedCapacity: n) { buf, initializedCount in
+                    shortwave.data.withUnsafeBufferPointer { src in
+                        for i in 0..<n {
+                            buf[i] = src[i] * scale
+                        }
+                    }
+                    initializedCount = n
+                }
+                return DataAndUnit(out, shortwave.unit)
             })
         }
 
@@ -1120,7 +1138,18 @@ struct VariableHourlyMappings<Reader: GenericReaderProtocol> {
         _ rhs: DerivedMapping<Reader.MixingVar>
     ) -> DerivedMapping<Reader.MixingVar> {
         return .two(.mapped(lhs), .mapped(rhs)) { lhs, rhs, _ in
-            return DataAndUnit(zip(lhs.data, rhs.data).map(Swift.max), lhs.unit)
+            let n = Swift.min(lhs.data.count, rhs.data.count)
+            let out = [Float](unsafeUninitializedCapacity: n) { buf, initializedCount in
+                lhs.data.withUnsafeBufferPointer { lp in
+                    rhs.data.withUnsafeBufferPointer { rp in
+                        for i in 0..<n {
+                            buf[i] = Swift.max(lp[i], rp[i])
+                        }
+                    }
+                }
+                initializedCount = n
+            }
+            return DataAndUnit(out, lhs.unit)
         }
     }
 
@@ -1137,29 +1166,77 @@ struct VariableHourlyMappings<Reader: GenericReaderProtocol> {
 
         // `variableFromString` validates the name, not whether the domain stores the requested level.
         // Interpolate known missing ICON levels before falling back to the structurally valid raw name.
-        let calculate: (DataAndUnit, DataAndUnit) -> DataAndUnit
         switch variable {
         case .temperature, .wind_u_component, .wind_v_component:
+            guard
+                let lower = Reader.variableFromString("\(variable.rawValue)_\(interpolation.lowerLevel)hPa"),
+                let upper = Reader.variableFromString("\(variable.rawValue)_\(interpolation.upperLevel)hPa")
+            else {
+                return nil
+            }
             // linear interpolation
             let fraction = Float(level - interpolation.lowerLevel) / Float(interpolation.upperLevel - interpolation.lowerLevel)
-            calculate = { lower, upper in
-                return DataAndUnit(zip(lower.data, upper.data).map { $0 + fraction * ($1 - $0) }, lower.unit)
-            }
-        case .relative_humidity:
-            // mean interpolation???
-            calculate = { lower, upper in
-                return DataAndUnit(zip(lower.data, upper.data).map { ($0 + $1) / 2 }, lower.unit)
-            }
-        case .geopotential_height:
-            let fraction = Float(level - interpolation.lowerLevel) / Float(interpolation.upperLevel - interpolation.lowerLevel)
-            calculate = { lower, upper in
-                let height = zip(lower.data, upper.data).map { lower, upper -> Float in
-                    let lowerPressure = Meteorology.pressureLevelHpA(altitudeAboveSeaLevelMeters: lower)
-                    let upperPressure = Meteorology.pressureLevelHpA(altitudeAboveSeaLevelMeters: upper)
-                    return Meteorology.altitudeAboveSeaLevelMeters(pressureLevelHpA: lowerPressure + fraction * (upperPressure - lowerPressure))
+            return .mapped(.two(.raw(lower), .raw(upper)) { lower, upper, _ in
+                let n = Swift.min(lower.data.count, upper.data.count)
+                let out = [Float](unsafeUninitializedCapacity: n) { buf, initializedCount in
+                    lower.data.withUnsafeBufferPointer { lp in
+                        upper.data.withUnsafeBufferPointer { up in
+                            for i in 0..<n {
+                                let l = lp[i]
+                                buf[i] = l + fraction * (up[i] - l)
+                            }
+                        }
+                    }
+                    initializedCount = n
                 }
-                return DataAndUnit(height, lower.unit)
+                return DataAndUnit(out, lower.unit)
+            })
+        case .relative_humidity:
+            guard
+                let lower = Reader.variableFromString("\(variable.rawValue)_\(interpolation.lowerLevel)hPa"),
+                let upper = Reader.variableFromString("\(variable.rawValue)_\(interpolation.upperLevel)hPa")
+            else {
+                return nil
             }
+            // mean interpolation???
+            return .mapped(.two(.raw(lower), .raw(upper)) { lower, upper, _ in
+                let n = Swift.min(lower.data.count, upper.data.count)
+                let out = [Float](unsafeUninitializedCapacity: n) { buf, initializedCount in
+                    lower.data.withUnsafeBufferPointer { lp in
+                        upper.data.withUnsafeBufferPointer { up in
+                            for i in 0..<n {
+                                buf[i] = (lp[i] + up[i]) / 2
+                            }
+                        }
+                    }
+                    initializedCount = n
+                }
+                return DataAndUnit(out, lower.unit)
+            })
+        case .geopotential_height:
+            guard
+                let lower = Reader.variableFromString("\(variable.rawValue)_\(interpolation.lowerLevel)hPa"),
+                let upper = Reader.variableFromString("\(variable.rawValue)_\(interpolation.upperLevel)hPa")
+            else {
+                return nil
+            }
+            let fraction = Float(level - interpolation.lowerLevel) / Float(interpolation.upperLevel - interpolation.lowerLevel)
+            return .mapped(.two(.raw(lower), .raw(upper)) { lower, upper, _ in
+                let n = Swift.min(lower.data.count, upper.data.count)
+                let out = [Float](unsafeUninitializedCapacity: n) { buf, initializedCount in
+                    lower.data.withUnsafeBufferPointer { lp in
+                        upper.data.withUnsafeBufferPointer { up in
+                            for i in 0..<n {
+                                let lowerPressure = Meteorology.pressureLevelHpA(altitudeAboveSeaLevelMeters: lp[i])
+                                let upperPressure = Meteorology.pressureLevelHpA(altitudeAboveSeaLevelMeters: up[i])
+                                buf[i] = Meteorology.altitudeAboveSeaLevelMeters(pressureLevelHpA: lowerPressure + fraction * (upperPressure - lowerPressure))
+                            }
+                        }
+                    }
+                    initializedCount = n
+                }
+                return DataAndUnit(out, lower.unit)
+            })
         case .relativehumidity,
              .windspeed, .wind_speed,
              .winddirection, .wind_direction,
@@ -1168,17 +1245,6 @@ struct VariableHourlyMappings<Reader: GenericReaderProtocol> {
              .vertical_velocity:
             return raw()
         }
-
-        guard
-            let lower = Reader.variableFromString("\(variable.rawValue)_\(interpolation.lowerLevel)hPa"),
-            let upper = Reader.variableFromString("\(variable.rawValue)_\(interpolation.upperLevel)hPa")
-        else {
-            return nil
-        }
-
-        return .mapped(.two(.raw(lower), .raw(upper)) { lower, upper, _ in
-            return calculate(lower, upper)
-        })
     }
 
     func getDeriverMap(variable: VariableOrSpread<ForecastPressureVariable>) -> DerivedMapping<Reader.MixingVar>? {
@@ -1243,16 +1309,22 @@ struct VariableHourlyMappings<Reader: GenericReaderProtocol> {
                 return nil
             }
             return .two(temperature, relativeHumidity) { temperature, relativeHumidity, _ in
-                let dewpoint = zip(temperature.data, relativeHumidity.data).map(Meteorology.dewpoint)
-                return DataAndUnit(dewpoint, .celsius)
+                return DataAndUnit(Meteorology.dewpoint(temperature: temperature.data, relativeHumidity: relativeHumidity.data), .celsius)
             }
         case .cloud_cover:
             guard let relativeHumidity = pressureLevelInput(.relative_humidity, at: pressure.level) else {
                 return nil
             }
+            let rhCrit = Meteorology.relativeHumidityThreshold(pressureHPa: Float(pressure.level))
             return .one(relativeHumidity) { relativeHumidity, _ in
-                let cloudCover = relativeHumidity.data.map {
-                    Meteorology.relativeHumidityToCloudCover(relativeHumidity: $0, pressureHPa: Float(pressure.level))
+                let n = relativeHumidity.data.count
+                let cloudCover = [Float](unsafeUninitializedCapacity: n) { buf, initializedCount in
+                    relativeHumidity.data.withUnsafeBufferPointer { rhPtr in
+                        for i in 0..<n {
+                            buf[i] = Meteorology.cloudCover(relativeHumidity: rhPtr[i], rhCrit: rhCrit)
+                        }
+                    }
+                    initializedCount = n
                 }
                 return DataAndUnit(cloudCover, .percentage)
             }
@@ -1405,7 +1477,16 @@ struct VariableHourlyMappings<Reader: GenericReaderProtocol> {
                 return .from(input: shortwave)
             case .direct_radiation, .diffuse_radiation:
                 return .one(.raw(rawVariable)) { radiation, _ in
-                    return DataAndUnit(radiation.data.map { max($0, 0) }, radiation.unit)
+                    let n = radiation.data.count
+                    let out = [Float](unsafeUninitializedCapacity: n) { buf, initializedCount in
+                        radiation.data.withUnsafeBufferPointer { src in
+                            for i in 0..<n {
+                                buf[i] = max(src[i], 0)
+                            }
+                        }
+                        initializedCount = n
+                    }
+                    return DataAndUnit(out, radiation.unit)
                 }
             default:
                 return .direct(rawVariable)
@@ -1724,8 +1805,7 @@ struct VariableHourlyMappings<Reader: GenericReaderProtocol> {
                 return nil
             }
             return .two(.raw(temperature), .raw(dew)) { temperature, dew, _ in
-                let relativeHumidity = zip(temperature.data, dew.data).map(Meteorology.relativeHumidity)
-                return DataAndUnit(relativeHumidity, .percentage)
+                return DataAndUnit(Meteorology.relativeHumidity(temperature: temperature.data, dewpoint: dew.data), .percentage)
             }
         case .air_density_2m:
             guard
@@ -1736,7 +1816,19 @@ struct VariableHourlyMappings<Reader: GenericReaderProtocol> {
                 return nil
             }
             return .three(.raw(temperature), .mapped(relhum), .mapped(pressure)) { temperature, relhum, pressure, _ in
-                let airDensity = zip(temperature.data, zip(relhum.data, pressure.data)).map({Meteorology.airDensity(temperature: $0, relativeHumidity: $1.0, pressure: $1.1)})
+                let n = Swift.min(temperature.data.count, Swift.min(relhum.data.count, pressure.data.count))
+                let airDensity = [Float](unsafeUninitializedCapacity: n) { buf, initializedCount in
+                    temperature.data.withUnsafeBufferPointer { tPtr in
+                        relhum.data.withUnsafeBufferPointer { rhPtr in
+                            pressure.data.withUnsafeBufferPointer { pPtr in
+                                for i in 0..<n {
+                                    buf[i] = Meteorology.airDensity(temperature: tPtr[i], relativeHumidity: rhPtr[i], pressure: pPtr[i])
+                                }
+                            }
+                        }
+                    }
+                    initializedCount = n
+                }
                 return DataAndUnit(airDensity, .kilogramPerCubicMetre)
             }
         case .dewpoint_2m:
@@ -1749,8 +1841,7 @@ struct VariableHourlyMappings<Reader: GenericReaderProtocol> {
                 return nil
             }
             return .two(.raw(temperature), .raw(rh)) { temperature, rh, _ in
-                let dewpoint = zip(temperature.data, rh.data).map(Meteorology.dewpoint)
-                return DataAndUnit(dewpoint, .celsius)
+                return DataAndUnit(Meteorology.dewpoint(temperature: temperature.data, relativeHumidity: rh.data), .celsius)
             }
         case .vapour_pressure_deficit, .vapor_pressure_deficit:
             guard
@@ -1760,7 +1851,7 @@ struct VariableHourlyMappings<Reader: GenericReaderProtocol> {
                 return nil
             }
             return .two(.raw(temperature), .mapped(dewpoint)) { temperature, dewpoint, _ in
-                return DataAndUnit(zip(temperature.data, dewpoint.data).map(Meteorology.vaporPressureDeficit), .kilopascal)
+                return DataAndUnit(Meteorology.vaporPressureDeficit(temperature2mCelsius: temperature.data, dewpointCelsius: dewpoint.data), .kilopascal)
             }
         case .evapotranspiration:
             guard let latent = Reader.variableFromString("latent_heat_flux") else {
@@ -1797,7 +1888,17 @@ struct VariableHourlyMappings<Reader: GenericReaderProtocol> {
                 return nil
             }
             return .two(.mapped(direct), .mapped(diffuse)) { direct, diffuse, _ in
-                let ghi = zip(direct.data, diffuse.data).map(+)
+                let n = Swift.min(direct.data.count, diffuse.data.count)
+                let ghi = [Float](unsafeUninitializedCapacity: n) { buf, initializedCount in
+                    direct.data.withUnsafeBufferPointer { dp in
+                        diffuse.data.withUnsafeBufferPointer { dfp in
+                            for i in 0..<n {
+                                buf[i] = dp[i] + dfp[i]
+                            }
+                        }
+                    }
+                    initializedCount = n
+                }
                 return DataAndUnit(ghi, direct.unit)
             }
         case .shortwave_radiation_spread:
@@ -1809,8 +1910,7 @@ struct VariableHourlyMappings<Reader: GenericReaderProtocol> {
                 return nil
             }
             return .two(.raw(direct), .raw(diffuse)) { direct, diffuse, _ in
-                let ghi = zip(direct.data, diffuse.data).map({ sqrt($0*$0 + $1*$1) })
-                return DataAndUnit(ghi, direct.unit)
+                return DataAndUnit(Meteorology.windspeed(u: direct.data, v: diffuse.data), direct.unit)
             }
         case .diffuse_radiation:
             guard let swrad = shortwaveRadiationInput() else {
@@ -1818,7 +1918,18 @@ struct VariableHourlyMappings<Reader: GenericReaderProtocol> {
             }
             if let direct = Reader.variableFromString("direct_radiation") {
                 return .two(swrad, .raw(direct)) { swrad, direct, _ in
-                    return DataAndUnit(zip(swrad.data, direct.data).map({max($0-$1, 0)}), swrad.unit)
+                    let n = Swift.min(swrad.data.count, direct.data.count)
+                    let out = [Float](unsafeUninitializedCapacity: n) { buf, initializedCount in
+                        swrad.data.withUnsafeBufferPointer { sp in
+                            direct.data.withUnsafeBufferPointer { dp in
+                                for i in 0..<n {
+                                    buf[i] = max(sp[i] - dp[i], 0)
+                                }
+                            }
+                        }
+                        initializedCount = n
+                    }
+                    return DataAndUnit(out, swrad.unit)
                 }
             }
             return .located { reader in
@@ -1833,13 +1944,34 @@ struct VariableHourlyMappings<Reader: GenericReaderProtocol> {
             }
             if let diffuse = Reader.variableFromString("diffuse_radiation") {
                 return .two(swrad, .raw(diffuse)) { swrad, diffuse, _ in
-                    return DataAndUnit(zip(swrad.data, diffuse.data).map({max($0-$1, 0)}), swrad.unit)
+                    let n = Swift.min(swrad.data.count, diffuse.data.count)
+                    let out = [Float](unsafeUninitializedCapacity: n) { buf, initializedCount in
+                        swrad.data.withUnsafeBufferPointer { sp in
+                            diffuse.data.withUnsafeBufferPointer { dp in
+                                for i in 0..<n {
+                                    buf[i] = max(sp[i] - dp[i], 0)
+                                }
+                            }
+                        }
+                        initializedCount = n
+                    }
+                    return DataAndUnit(out, swrad.unit)
                 }
             }
             return .located { reader in
                 .one(swrad) { swrad, time in
                     let diffuse = Zensun.calculateDiffuseRadiationBackwards(shortwaveRadiation: swrad.data, latitude: reader.modelLat, longitude: reader.modelLon, timerange: time.time)
-                    let direct = zip(swrad.data, diffuse).map { max($0 - $1, 0) }
+                    let n = Swift.min(swrad.data.count, diffuse.count)
+                    let direct = [Float](unsafeUninitializedCapacity: n) { buf, initializedCount in
+                        swrad.data.withUnsafeBufferPointer { sp in
+                            diffuse.withUnsafeBufferPointer { dp in
+                                for i in 0..<n {
+                                    buf[i] = max(sp[i] - dp[i], 0)
+                                }
+                            }
+                        }
+                        initializedCount = n
+                    }
                     return DataAndUnit(direct, swrad.unit)
                 }
             }
@@ -1907,7 +2039,15 @@ struct VariableHourlyMappings<Reader: GenericReaderProtocol> {
                 return nil
             }
             return .one(.mapped(snowWater)) { snowWater, time in
-                let snowfall = snowWater.data.map { $0 * 0.7 }
+                let n = snowWater.data.count
+                let snowfall = [Float](unsafeUninitializedCapacity: n) { buf, initializedCount in
+                    snowWater.data.withUnsafeBufferPointer { src in
+                        for i in 0..<n {
+                            buf[i] = src[i] * 0.7
+                        }
+                    }
+                    initializedCount = n
+                }
                 return DataAndUnit(snowfall, .centimetre)
             }
         case .direct_normal_irradiance, .direct_normal_irradiance_spread:
@@ -1925,11 +2065,22 @@ struct VariableHourlyMappings<Reader: GenericReaderProtocol> {
                let precip = Reader.variableFromString("precipitation") {
                 return .located { reader in
                     .two(.raw(snowline), .raw(precip)) { snowline, precip, _ in
-                        let snowWater = zip(snowline.data, precip.data).map {
-                            guard $0.isFinite, $1.isFinite else {
-                                return Float.nan
+                        let elev = reader.targetElevation
+                        let n = Swift.min(snowline.data.count, precip.data.count)
+                        let snowWater = [Float](unsafeUninitializedCapacity: n) { buf, initializedCount in
+                            snowline.data.withUnsafeBufferPointer { slp in
+                                precip.data.withUnsafeBufferPointer { pp in
+                                    for i in 0..<n {
+                                        let sl = slp[i], p = pp[i]
+                                        if sl.isFinite && p.isFinite {
+                                            buf[i] = sl < elev ? p : 0
+                                        } else {
+                                            buf[i] = .nan
+                                        }
+                                    }
+                                }
                             }
-                            return $0 < reader.targetElevation ? $1 : 0
+                            initializedCount = n
                         }
                         return DataAndUnit(snowWater, precip.unit)
                     }
@@ -1939,7 +2090,17 @@ struct VariableHourlyMappings<Reader: GenericReaderProtocol> {
             if let t2m = Reader.variableFromString("temperature_2m"),
                let precip = Reader.variableFromString("precipitation") {
                 return .two(.raw(precip), .raw(t2m)) { precip, t2m, _ in
-                    let snowWater = zip(t2m.data, precip.data).map({ $1 * ($0 >= 0 ? 0 : 1) })
+                    let n = Swift.min(t2m.data.count, precip.data.count)
+                    let snowWater = [Float](unsafeUninitializedCapacity: n) { buf, initializedCount in
+                        t2m.data.withUnsafeBufferPointer { tp in
+                            precip.data.withUnsafeBufferPointer { pp in
+                                for i in 0..<n {
+                                    buf[i] = pp[i] * (tp[i] >= 0 ? 0 : 1)
+                                }
+                            }
+                        }
+                        initializedCount = n
+                    }
                     return DataAndUnit(snowWater, precip.unit)
                 }
             }
@@ -1954,17 +2115,36 @@ struct VariableHourlyMappings<Reader: GenericReaderProtocol> {
             if let showers = convectivePrecipitationInput() {
                 // ECPDS archives before October 2025 may lack showers; missing values contribute zero.
                 return .three(.raw(precip), .mapped(snowwater), showers) { precip, snowwater, showers, _ in
-                    let rain = zip(precip.data, zip(snowwater.data, showers.data)).map({
-                        return max($0.0 - $0.1.0 - ($0.1.1.isNaN ? 0 : $0.1.1), 0)
-                    })
+                    let n = Swift.min(precip.data.count, Swift.min(snowwater.data.count, showers.data.count))
+                    let rain = [Float](unsafeUninitializedCapacity: n) { buf, initializedCount in
+                        precip.data.withUnsafeBufferPointer { pp in
+                            snowwater.data.withUnsafeBufferPointer { swp in
+                                showers.data.withUnsafeBufferPointer { shp in
+                                    for i in 0..<n {
+                                        let sh = shp[i]
+                                        buf[i] = max(pp[i] - swp[i] - (sh.isNaN ? 0 : sh), 0)
+                                    }
+                                }
+                            }
+                        }
+                        initializedCount = n
+                    }
                     return DataAndUnit(rain, precip.unit)
                 }
 
             }
             return .two(.raw(precip), .mapped(snowwater)) { precip, snowwater, _ in
-                let rain = zip(precip.data, snowwater.data).map({
-                    return max($0.0 - $0.1, 0)
-                })
+                let n = Swift.min(precip.data.count, snowwater.data.count)
+                let rain = [Float](unsafeUninitializedCapacity: n) { buf, initializedCount in
+                    precip.data.withUnsafeBufferPointer { pp in
+                        snowwater.data.withUnsafeBufferPointer { swp in
+                            for i in 0..<n {
+                                buf[i] = max(pp[i] - swp[i], 0)
+                            }
+                        }
+                    }
+                    initializedCount = n
+                }
                 return DataAndUnit(rain, precip.unit)
             }
         case .showers:
@@ -1976,8 +2156,18 @@ struct VariableHourlyMappings<Reader: GenericReaderProtocol> {
                 return nil
             }
             return .three(.raw(precip), .mapped(rain), .mapped(snowwater)) { precip, rain, snowwater, _ in
-                let showers = zip(zip(precip.data, rain.data), snowwater.data).map {
-                    max($0.0 - $0.1 - $1, 0)
+                let n = Swift.min(precip.data.count, Swift.min(rain.data.count, snowwater.data.count))
+                let showers = [Float](unsafeUninitializedCapacity: n) { buf, initializedCount in
+                    precip.data.withUnsafeBufferPointer { pp in
+                        rain.data.withUnsafeBufferPointer { rp in
+                            snowwater.data.withUnsafeBufferPointer { swp in
+                                for i in 0..<n {
+                                    buf[i] = max(pp[i] - rp[i] - swp[i], 0)
+                                }
+                            }
+                        }
+                    }
+                    initializedCount = n
                 }
                 return DataAndUnit(showers, precip.unit)
             }
@@ -2009,7 +2199,18 @@ struct VariableHourlyMappings<Reader: GenericReaderProtocol> {
             return .located { reader in
                 .one(.mapped(radiation)) { sw, time in
                     let factor = Zensun.backwardsAveragedToInstantFactor(time: time.time, latitude: reader.modelLat, longitude: reader.modelLon)
-                    return DataAndUnit(zip(sw.data, factor).map(*), sw.unit)
+                    let n = Swift.min(sw.data.count, factor.count)
+                    let out = [Float](unsafeUninitializedCapacity: n) { buf, initializedCount in
+                        sw.data.withUnsafeBufferPointer { sp in
+                            factor.withUnsafeBufferPointer { fp in
+                                for i in 0..<n {
+                                    buf[i] = sp[i] * fp[i]
+                                }
+                            }
+                        }
+                        initializedCount = n
+                    }
+                    return DataAndUnit(out, sw.unit)
                 }
             }
         case .shortwave_radiation_clear_sky_instant:
@@ -2019,7 +2220,18 @@ struct VariableHourlyMappings<Reader: GenericReaderProtocol> {
             return .located { reader in
                 .one(.mapped(radiation)) { sw, time in
                     let factor = Zensun.backwardsAveragedToInstantFactor(time: time.time, latitude: reader.modelLat, longitude: reader.modelLon)
-                    return DataAndUnit(zip(sw.data, factor).map(*), sw.unit)
+                    let n = Swift.min(sw.data.count, factor.count)
+                    let out = [Float](unsafeUninitializedCapacity: n) { buf, initializedCount in
+                        sw.data.withUnsafeBufferPointer { sp in
+                            factor.withUnsafeBufferPointer { fp in
+                                for i in 0..<n {
+                                    buf[i] = sp[i] * fp[i]
+                                }
+                            }
+                        }
+                        initializedCount = n
+                    }
+                    return DataAndUnit(out, sw.unit)
                 }
             }
         case .direct_normal_irradiance_instant:
@@ -2039,7 +2251,18 @@ struct VariableHourlyMappings<Reader: GenericReaderProtocol> {
             return .located { reader in
                 .one(.mapped(directRadiation)) { direct, time in
                     let factor = Zensun.backwardsAveragedToInstantFactor(time: time.time, latitude: reader.modelLat, longitude: reader.modelLon)
-                    return DataAndUnit(zip(direct.data, factor).map(*), direct.unit)
+                    let n = Swift.min(direct.data.count, factor.count)
+                    let out = [Float](unsafeUninitializedCapacity: n) { buf, initializedCount in
+                        direct.data.withUnsafeBufferPointer { dp in
+                            factor.withUnsafeBufferPointer { fp in
+                                for i in 0..<n {
+                                    buf[i] = dp[i] * fp[i]
+                                }
+                            }
+                        }
+                        initializedCount = n
+                    }
+                    return DataAndUnit(out, direct.unit)
                 }
             }
         case .diffuse_radiation_instant:
@@ -2049,7 +2272,18 @@ struct VariableHourlyMappings<Reader: GenericReaderProtocol> {
             return .located { reader in
                 .one(.mapped(diffuseRadiation)) { diff, time in
                     let factor = Zensun.backwardsAveragedToInstantFactor(time: time.time, latitude: reader.modelLat, longitude: reader.modelLon)
-                    return DataAndUnit(zip(diff.data, factor).map(*), diff.unit)
+                    let n = Swift.min(diff.data.count, factor.count)
+                    let out = [Float](unsafeUninitializedCapacity: n) { buf, initializedCount in
+                        diff.data.withUnsafeBufferPointer { dp in
+                            factor.withUnsafeBufferPointer { fp in
+                                for i in 0..<n {
+                                    buf[i] = dp[i] * fp[i]
+                                }
+                            }
+                        }
+                        initializedCount = n
+                    }
+                    return DataAndUnit(out, diff.unit)
                 }
             }
         case .wet_bulb_temperature_2m:

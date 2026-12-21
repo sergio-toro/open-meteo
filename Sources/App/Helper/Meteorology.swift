@@ -6,12 +6,39 @@ enum Meteorology {
     @inlinable static func windspeed(u: Float, v: Float) -> Float {
         return sqrt(u * u + v * v)
     }
+
+    /// Calculate windspeed from u/v component arrays without zip/map overhead
+    @inlinable static func windspeed(u: [Float], v: [Float]) -> [Float] {
+        let n = Swift.min(u.count, v.count)
+        return [Float](unsafeUninitializedCapacity: n) { out, initializedCount in
+            u.withUnsafeBufferPointer { uPtr in
+                v.withUnsafeBufferPointer { vPtr in
+                    for i in 0..<n {
+                        let ui = uPtr[i]
+                        let vi = vPtr[i]
+                        out[i] = sqrt(ui * ui + vi * vi)
+                    }
+                }
+            }
+            initializedCount = n
+        }
+    }
     
     // Calculate wind speed and adjust level using logarithmic wind power law
     @inlinable static func windspeed(u: [Float], v: [Float], levelFrom: Float, levelTo: Float) -> [Float] {
         let factor = Self.scaleWindFactor(from: levelFrom, to: levelTo)
-        return zip(u,v).map {
-            sqrt($0*$0 + $1*$1) * factor
+        let n = Swift.min(u.count, v.count)
+        return [Float](unsafeUninitializedCapacity: n) { out, initializedCount in
+            u.withUnsafeBufferPointer { uPtr in
+                v.withUnsafeBufferPointer { vPtr in
+                    for i in 0..<n {
+                        let ui = uPtr[i]
+                        let vi = vPtr[i]
+                        out[i] = sqrt(ui * ui + vi * vi) * factor
+                    }
+                }
+            }
+            initializedCount = n
         }
     }
     
@@ -35,7 +62,13 @@ enum Meteorology {
 
     /// Calculate the direction a current is flowing towards from its vector components.
     @inlinable static func oceanCurrentDirection(u: [Float], v: [Float]) -> [Float] {
-        return windirectionFast(u: u, v: v).map(oppositeDirection)
+        var dir = windirectionFast(u: u, v: v)
+        dir.withUnsafeMutableBufferPointer { buf in
+            for i in 0..<buf.count {
+                buf[i] = oppositeDirection(buf[i])
+            }
+        }
+        return dir
     }
     
     /// Calculate evapotranspiration
@@ -47,14 +80,22 @@ enum Meteorology {
     static func surfacePressure(temperature: [Float], pressure: [Float], elevation: Float) -> [Float] {
         precondition(temperature.count == pressure.count)
         let elevation = elevation.isNaN ? 0 : elevation
-        
-        return zip(temperature, pressure).map { t, p -> Float in
-            /// Sea level temperature in kelvin
-            let t0 = (t + 273.15 + 0.0065 * elevation)
-            // https://physics.stackexchange.com/questions/14678/pressure-at-a-given-altitude
-            // exponent = (g*M/r*L) = (9.80665 * 0.0289644) / (8.31447 * 0.0065)
-            let factor = powf(1 - (0.0065 * elevation) / t0, -5.25578129287)
-            return p / factor
+        let n = temperature.count
+        let hTerm = 0.0065 * elevation
+        return [Float](unsafeUninitializedCapacity: n) { out, initializedCount in
+            temperature.withUnsafeBufferPointer { tPtr in
+                pressure.withUnsafeBufferPointer { pPtr in
+                    for i in 0..<n {
+                        /// Sea level temperature in kelvin
+                        let t0 = (tPtr[i] + 273.15) + hTerm
+                        // https://physics.stackexchange.com/questions/14678/pressure-at-a-given-altitude
+                        // exponent = (g*M/r*L) = (9.80665 * 0.0289644) / (8.31447 * 0.0065)
+                        let factor = powf(1 - hTerm / t0, -5.25578129287)
+                        out[i] = pPtr[i] / factor
+                    }
+                }
+            }
+            initializedCount = n
         }
     }
     
@@ -151,17 +192,18 @@ enum Meteorology {
     /// Element-wise max cloud cover over a group of (rh array, rhCrit) pairs.
     @inlinable static func cloudCoverFromRH(_ levels: [(rh: [Float], rhCrit: Float)]) -> [Float] {
         guard let first = levels.first else { return [] }
-        var out = [Float]()
-        out.reserveCapacity(first.rh.count)
-        for i in first.rh.indices {
-            var maxCC: Float = 0
-            for (rh, rhCrit) in levels {
-                let cc = cloudCover(relativeHumidity: rh[i], rhCrit: rhCrit)
-                if cc > maxCC { maxCC = cc }
+        let n = first.rh.count
+        return [Float](unsafeUninitializedCapacity: n) { out, initializedCount in
+            for i in 0..<n {
+                var maxCC: Float = 0
+                for (rh, rhCrit) in levels {
+                    let cc = cloudCover(relativeHumidity: rh[i], rhCrit: rhCrit)
+                    if cc > maxCC { maxCC = cc }
+                }
+                out[i] = maxCC
             }
-            out.append(maxCC)
+            initializedCount = n
         }
-        return out
     }
 
     /// Calculate upper level clouds from relative humidity using Sundqvist et al. (1989).
@@ -175,13 +217,19 @@ enum Meteorology {
     static func cloudCoverTotal(low: [Float], mid: [Float], high: [Float]) -> [Float] {
         precondition(low.count == mid.count)
         precondition(low.count == high.count)
-        
-        var out = [Float]()
-        out.reserveCapacity(low.count)
-        for i in low.indices {
-            out.append(min(low[i] * 0.9 + mid[i] * 0.6 + high[i] * 0.3, 100))
+        let n = low.count
+        return [Float](unsafeUninitializedCapacity: n) { out, initializedCount in
+            low.withUnsafeBufferPointer { lPtr in
+                mid.withUnsafeBufferPointer { mPtr in
+                    high.withUnsafeBufferPointer { hPtr in
+                        for i in 0..<n {
+                            out[i] = min(lPtr[i] * 0.9 + mPtr[i] * 0.6 + hPtr[i] * 0.3, 100)
+                        }
+                    }
+                }
+            }
+            initializedCount = n
         }
-        return out
     }
     
     /// Apparent temperature which combines the effects of humidity, solar radiation and wind on the feels-like temperature should be added. It is similar to the Wet-bulb globe temperature
@@ -204,14 +252,27 @@ enum Meteorology {
         if let shortwave_radiation {
             precondition(temperature_2m.count == shortwave_radiation.count)
         }
-        
-        var out = [Float]()
-        out.reserveCapacity(temperature_2m.count)
-        for i in temperature_2m.indices {
-            let at = Self.apparentTemperature(temperature_2m: temperature_2m[i], relativehumidity_2m: relativehumidity_2m[i], windspeed_10m: windspeed_10m[i], shortwave_radiation: shortwave_radiation?[i])
-            out.append(at)
+        let n = temperature_2m.count
+        return [Float](unsafeUninitializedCapacity: n) { out, initializedCount in
+            temperature_2m.withUnsafeBufferPointer { tPtr in
+                relativehumidity_2m.withUnsafeBufferPointer { rhPtr in
+                    windspeed_10m.withUnsafeBufferPointer { wPtr in
+                        if let shortwave_radiation {
+                            shortwave_radiation.withUnsafeBufferPointer { rPtr in
+                                for i in 0..<n {
+                                    out[i] = Self.apparentTemperature(temperature_2m: tPtr[i], relativehumidity_2m: rhPtr[i], windspeed_10m: wPtr[i], shortwave_radiation: rPtr[i])
+                                }
+                            }
+                        } else {
+                            for i in 0..<n {
+                                out[i] = Self.apparentTemperature(temperature_2m: tPtr[i], relativehumidity_2m: rhPtr[i], windspeed_10m: wPtr[i], shortwave_radiation: nil)
+                            }
+                        }
+                    }
+                }
+            }
+            initializedCount = n
         }
-        return out
     }
     
     /// Calculate vapor pressure deficit from temperature and dewpoint in celesius. Returns kiloPascal (kPa)
@@ -224,6 +285,20 @@ enum Meteorology {
         
         /// just in case dewpoint is larger than temperature
         return max(esat - ea, 0)
+    }
+
+    @inlinable public static func vaporPressureDeficit(temperature2mCelsius: [Float], dewpointCelsius: [Float]) -> [Float] {
+        let n = Swift.min(temperature2mCelsius.count, dewpointCelsius.count)
+        return [Float](unsafeUninitializedCapacity: n) { out, initializedCount in
+            temperature2mCelsius.withUnsafeBufferPointer { tPtr in
+                dewpointCelsius.withUnsafeBufferPointer { dPtr in
+                    for i in 0..<n {
+                        out[i] = vaporPressureDeficit(temperature2mCelsius: tPtr[i], dewpointCelsius: dPtr[i])
+                    }
+                }
+            }
+            initializedCount = n
+        }
     }
     
     /// Factor that need to be applied to scale wind from one level to another. Only valid for altitude below 100 meters.
@@ -241,6 +316,20 @@ enum Meteorology {
         let λ = Float(243.04)
         return max(min(100 * exp((β * dewpoint) / (λ + dewpoint)) / exp((β * temperature) / (λ + temperature)), 100), 0)
     }
+
+    @inlinable public static func relativeHumidity(temperature: [Float], dewpoint: [Float]) -> [Float] {
+        let n = Swift.min(temperature.count, dewpoint.count)
+        return [Float](unsafeUninitializedCapacity: n) { out, initializedCount in
+            temperature.withUnsafeBufferPointer { tPtr in
+                dewpoint.withUnsafeBufferPointer { dPtr in
+                    for i in 0..<n {
+                        out[i] = relativeHumidity(temperature: tPtr[i], dewpoint: dPtr[i])
+                    }
+                }
+            }
+            initializedCount = n
+        }
+    }
     
     /// Calculate relative dewpoint from humidity and temperature
     /// See https://www.omnicalculator.com/physics/relative-humidity
@@ -248,7 +337,31 @@ enum Meteorology {
         let β = Float(17.625)
         let λ = Float(243.04)
         let rh = relativeHumidity == 0 ? Float(1) : relativeHumidity
-        return λ * (log(rh / 100) + ((β * temperature) / (λ + temperature))) / (β - log(rh / 100) - ((β * temperature) / (λ + temperature)))
+        let logRh = log(rh / 100)
+        let tempTerm = (β * temperature) / (λ + temperature)
+        return λ * (logRh + tempTerm) / (β - logRh - tempTerm)
+    }
+
+    /// Calculate dewpoint from temperature and relative humidity arrays without zip/map or duplicate log
+    @inlinable public static func dewpoint(temperature: [Float], relativeHumidity: [Float]) -> [Float] {
+        let β = Float(17.625)
+        let λ = Float(243.04)
+        let n = Swift.min(temperature.count, relativeHumidity.count)
+        return [Float](unsafeUninitializedCapacity: n) { out, initializedCount in
+            temperature.withUnsafeBufferPointer { tPtr in
+                relativeHumidity.withUnsafeBufferPointer { rhPtr in
+                    for i in 0..<n {
+                        let t = tPtr[i]
+                        let rhRaw = rhPtr[i]
+                        let rh = rhRaw == 0 ? Float(1) : rhRaw
+                        let logRh = log(rh / 100)
+                        let tempTerm = (β * t) / (λ + t)
+                        out[i] = λ * (logRh + tempTerm) / (β - logRh - tempTerm)
+                    }
+                }
+            }
+            initializedCount = n
+        }
     }
     
     /// Calculate relative humidity. All variables should be on the same level
@@ -338,11 +451,18 @@ enum Meteorology {
         let p = pressureLevel * 100
         let rgas: Float = 287.058 // J/(kg-K) => m2/(s2 K)
         let g: Float    = 9.80665            // m/s2
-        return zip(omega, temperature).map { omega, temperature in
-            let t = temperature + 273.15
-            let  rho = p / (rgas * t)         // density => kg/m3
-            let w = -omega / (rho * g)     // array operation
-            return w
+        let n = Swift.min(omega.count, temperature.count)
+        return [Float](unsafeUninitializedCapacity: n) { out, initializedCount in
+            omega.withUnsafeBufferPointer { oPtr in
+                temperature.withUnsafeBufferPointer { tPtr in
+                    for i in 0..<n {
+                        let t = tPtr[i] + 273.15
+                        let rho = p / (rgas * t)
+                        out[i] = -oPtr[i] / (rho * g)
+                    }
+                }
+            }
+            initializedCount = n
         }
     }
 
