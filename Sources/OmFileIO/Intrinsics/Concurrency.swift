@@ -2,7 +2,7 @@ import Foundation
 //import AsyncAlgorithms
 
 /*extension Optional {
-    func asyncMap<T>(
+    @inlinable func asyncMap<T>(
         _ transform: (WrappedType) async throws -> T
     ) async rethrows -> T? {
         guard let value = self else {
@@ -13,7 +13,7 @@ import Foundation
 }*/
 
 public extension Sequence {
-    func asyncMap<T>(
+    @inlinable func asyncMap<T>(
         _ transform: (Element) async throws -> T
     ) async rethrows -> [T] {
         var values = [T]()
@@ -24,7 +24,7 @@ public extension Sequence {
         return values
     }
     
-    func asyncFlatMap<T>(
+    @inlinable func asyncFlatMap<T>(
         _ transform: (Element) async throws -> [T]
     ) async rethrows -> [T] {
         var values = [T]()
@@ -36,7 +36,7 @@ public extension Sequence {
         return values
     }
     
-    func asyncCompactMap<T>(
+    @inlinable func asyncCompactMap<T>(
         _ transform: (Element) async throws -> T?
     ) async rethrows -> [T] {
         var values = [T]()

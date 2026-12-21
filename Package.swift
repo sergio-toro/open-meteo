@@ -10,10 +10,6 @@ let mArch = ProcessInfo.processInfo.environment["MARCH_SKYLAKE"] == "TRUE" ? ["-
 let mArch: [String] = []
 #endif
 
-let cmoFlags: [PackageDescription.SwiftSetting] = [
-    .unsafeFlags(["-cross-module-optimization"], .when(configuration: .release))
-]
-
 let swiftFlags: [PackageDescription.SwiftSetting] = [
     .unsafeFlags(["-cross-module-optimization", "-Ounchecked"],
     .when(configuration: .release))
@@ -120,9 +116,9 @@ let package = Package(
                 "OmFileIOC",
                 "OmTime"
             ],
-            swiftSettings: cmoFlags
+            swiftSettings: swiftFlags
         ),
-        .target(name: "OmTime", swiftSettings: cmoFlags),
+        .target(name: "OmTime", swiftSettings: swiftFlags),
         .target(name: "OmFileIOC"),
         .target(
             name: "Lbzip2"
