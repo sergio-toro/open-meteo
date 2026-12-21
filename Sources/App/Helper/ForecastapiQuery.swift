@@ -1,6 +1,12 @@
 import Foundation
+import Synchronization
 import Vapor
 @preconcurrency import SwiftTimeZoneLookup
+#if canImport(Glibc)
+import Glibc
+#elseif canImport(Darwin)
+import Darwin
+#endif
 
 struct ApiQueryStartEndRanges {
     let daily: ClosedRange<Timestamp>?
@@ -742,7 +748,7 @@ struct ApiQueryParameter: Content, ApiUnitsSelectable {
                     if tzStr == "auto" {
                         out.append(.auto)
                     } else {
-                        out.append(.timezone(try TimeZone.initWithFallback(tzStr)))
+                        out.append(.timezone(try TimeZone.cachedWithFallback(tzStr)))
                     }
                 }
                 if i == range.upperBound { break }
@@ -862,7 +868,7 @@ struct ApiQueryParameter: Content, ApiUnitsSelectable {
                 case .auto:
                     throw ForecastApiError.generic(message: "Timezone 'auto' not supported with bounding box queries")
                 case .timezone(let t):
-                    return TimezoneWithOffset(timezone: t)
+                    return TimezoneWithOffset.cached(timezone: t)
                 }
             }) ?? TimezoneWithOffset.gmt
             return .boundingBox(bb, dates: dates, timezone: timezone)
@@ -921,6 +927,10 @@ struct ApiQueryParameter: Content, ApiUnitsSelectable {
             }
         }
         if timezone.count == 1 {
+            if case .timezone(let tz) = timezone[0] {
+                let resolved = TimezoneWithOffset.cached(timezone: tz)
+                return coordinates.map { ($0, resolved) }
+            }
             return try coordinates.map {
                 ($0, try timezone[0].resolve(coordinate: $0))
             }
@@ -1264,7 +1274,7 @@ enum TimeZoneOrAuto: Codable, Equatable {
                 if timezone == "auto" {
                     return .auto
                 }
-                return .timezone(try TimeZone.initWithFallback(String(timezone)))
+                return .timezone(try TimeZone.cachedWithFallback(String(timezone)))
             }
         }
     }
@@ -1278,7 +1288,7 @@ enum TimeZoneOrAuto: Codable, Equatable {
                 longitude: coordinate.longitude
             )
         case .timezone(let timezone):
-            return .init(timezone: timezone)
+            return TimezoneWithOffset.cached(timezone: timezone)
         }
     }
 }
@@ -1307,16 +1317,94 @@ struct TimezoneWithOffset {
         self.abbreviation = timezone.abbreviation() ?? ""
     }
 
+    fileprivate struct TimezoneCacheState {
+        var hourBucket: Int = Int.min
+        var timeZones: [String: TimeZone] = [:]
+        var offsets: [String: TimezoneWithOffset] = [:]
+    }
+
+    fileprivate static let cache = Mutex<TimezoneCacheState>(TimezoneCacheState())
+
+    /// Resolve a `TimeZone` with a process-wide cache keyed by identifier.
+    /// The offset and abbreviation are cached separately per UTC hour bucket so
+    /// DST transitions stay exact.
+    static func cached(timezone: TimeZone) -> TimezoneWithOffset {
+        let identifier = timezone.identifier
+        let bucket = Int(time(nil)) / 3600
+        if let hit = cache.withLock({ state -> TimezoneWithOffset? in
+            if state.hourBucket != bucket {
+                state.hourBucket = bucket
+                state.offsets.removeAll(keepingCapacity: true)
+                return nil
+            }
+            return state.offsets[identifier]
+        }) {
+            return hit
+        }
+        let resolved = TimezoneWithOffset(timezone: timezone)
+        cache.withLock { state in
+            if state.hourBucket == bucket {
+                state.offsets[identifier] = resolved
+            }
+        }
+        return resolved
+    }
+
+    static func cached(identifier: String) throws -> TimezoneWithOffset {
+        let bucket = Int(time(nil)) / 3600
+        let cachedLookup = cache.withLock { state -> (offset: TimezoneWithOffset?, timeZone: TimeZone?) in
+            if state.hourBucket != bucket {
+                state.hourBucket = bucket
+                state.offsets.removeAll(keepingCapacity: true)
+                return (nil, state.timeZones[identifier])
+            }
+            if let hit = state.offsets[identifier] {
+                return (hit, nil)
+            }
+            return (nil, state.timeZones[identifier])
+        }
+        if let hit = cachedLookup.offset {
+            return hit
+        }
+        let tz: TimeZone
+        if let cachedTz = cachedLookup.timeZone {
+            tz = cachedTz
+        } else {
+            tz = try TimeZone.initWithFallback(identifier)
+            cache.withLock { state in
+                state.timeZones[identifier] = tz
+            }
+        }
+        let resolved = TimezoneWithOffset(timezone: tz)
+        cache.withLock { state in
+            if state.hourBucket == bucket {
+                state.offsets[identifier] = resolved
+            }
+        }
+        return resolved
+    }
+
     public init(latitude: Float, longitude: Float) throws {
         guard let identifier = TimezoneWithOffset.timezoneDatabase.simple(latitude: latitude, longitude: longitude) else {
             throw ForecastApiError.invalidTimezone
         }
-        self.init(timezone: try TimeZone.initWithFallback(identifier))
+        self = try TimezoneWithOffset.cached(identifier: identifier)
     }
     static let gmt = TimezoneWithOffset(utcOffsetSeconds: 0, identifier: "GMT", abbreviation: "GMT")
 }
 
 extension TimeZone {
+    static func cachedWithFallback(_ identifier: String) throws -> TimeZone {
+        if let hit = TimezoneWithOffset.cache.withLock({ $0.timeZones[identifier] }) {
+            return hit
+        }
+        let tz = try TimeZone.initWithFallback(identifier)
+        TimezoneWithOffset.cache.withLock { state in
+            state.timeZones[identifier] = tz
+        }
+        return tz
+    }
+
     static func initWithFallback(_ identifier: String) throws -> TimeZone {
         if let tz = TimeZone(identifier: identifier) {
             return tz
