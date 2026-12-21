@@ -5,33 +5,53 @@ import Logging
 import OmFileIO
 
 struct OmFileLocalRemoteOmReader {
+    struct LocalFileIdentity: Sendable, Hashable {
+        let inode: UInt64
+        let mtimeNs: Int64
+    }
+
     let reader: any OmFileReaderArrayProtocol<Float>
     let timestamps: [Timestamp]?
     let timeRangeDt: TimerangeDt?
+    /// Non-nil for local files; uniquely identifies the opened file version for cross-request caching.
+    let localIdentity: LocalFileIdentity?
     
     init<Backend: OmFileReaderBackend>(remoteFile: Backend) async throws {
         let readerRaw = try await OmFileReader(fn: remoteFile)
         self.reader = try readerRaw.expectArray(of: Float.self)
         self.timestamps = try await readerRaw.getChild(name: "time")?.asArray(of: Int.self)?.read().map(Timestamp.init)
         self.timeRangeDt = try await readerRaw.getTimeRangeDt()
+        self.localIdentity = nil
     }
 }
 
 extension OmFileLocalRemoteOmReader: OmFilePayload {
     init(fd: FileHandle) async throws {
+        let identity: LocalFileIdentity?
+        if let stats = try? fd.fileStats(), stats.st_ino != 0 {
+            #if os(Linux)
+            let mtimeNs = Int64(stats.st_mtim.tv_sec) &* 1_000_000_000 &+ Int64(stats.st_mtim.tv_nsec)
+            #else
+            let mtimeNs = Int64(stats.st_mtimespec.tv_sec) &* 1_000_000_000 &+ Int64(stats.st_mtimespec.tv_nsec)
+            #endif
+            identity = LocalFileIdentity(inode: UInt64(stats.st_ino), mtimeNs: mtimeNs)
+        } else {
+            identity = nil
+        }
         // On a network file system, a mapped file that another machine replaces raises SIGBUS on the next page fault and ends the process. pread only fails the read
         if OpenMeteo.dataReadBackendPread {
-            try await self.init(localFile: FileHandleWithCount(fd))
+            try await self.init(localFile: FileHandleWithCount(fd), localIdentity: identity)
         } else {
-            try await self.init(localFile: MmapFile(fn: fd, advice: .random))
+            try await self.init(localFile: MmapFile(fn: fd, advice: .random), localIdentity: identity)
         }
     }
 
-    private init<Backend: OmFileReaderBackend>(localFile: Backend) async throws {
+    private init<Backend: OmFileReaderBackend>(localFile: Backend, localIdentity: LocalFileIdentity?) async throws {
         let readerRaw = try await OmFileReader(fn: localFile)
         self.reader = try readerRaw.expectArray(of: Float.self)
         self.timestamps = try await readerRaw.getChild(name: "time")?.asArray(of: Int.self)?.read().map(Timestamp.init)
         self.timeRangeDt = try await readerRaw.getTimeRangeDt()
+        self.localIdentity = localIdentity
     }
     
     init(file: OmHttpReaderBackend) async throws {

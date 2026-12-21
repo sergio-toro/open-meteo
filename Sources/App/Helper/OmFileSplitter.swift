@@ -24,6 +24,9 @@ struct OmFileSplitter {
     /// Decoded chunks shared by the locations of one request. Only used to read single locations
     var decodedChunks: DecodedChunkCache? = nil
 
+    /// Process-wide cache of decoded local 3D chunks (defaults to `GlobalDecodedChunkCache.shared`).
+    var globalDecodedChunks: GlobalDecodedChunkCache? = GlobalDecodedChunkCache.shared
+
     /// Compression ratio largly depends on chunk size for location. For small timeranges e.g. icon-d2 (121 timesteps per file the nlocation parameter effects the file size:
     /// 1 = 2.09 GB
     /// 2 = 1.15 GB
@@ -360,12 +363,46 @@ struct OmFileSplitter {
     }
 
     /// Read one location from a time chunk. Decode all cells of the same chunk in this grid row once and keep them in
-    /// `decodedChunks`, so neighbouring locations of the same request copy their values instead of decoding again.
+    /// `globalDecodedChunks` (for local 3D files) or per-request `decodedChunks`, so neighbouring cells and requests
+    /// copy their values instead of decoding again.
     private func readChunkSegment(series: DecodedChunkCache.ResolvedSeries, directory: OmFileSystemManager.SeriesDirectory, decodedChunks: DecodedChunkCache, timeChunk: Int, location: Int, level: Int, timeOffsets: (file: Range<Int>, array: Range<Int>), into out: inout [Float], nTime: Int) async throws {
         let x = location % nx
         let segmentStart = location - x % chunknLocations
         let segmentEnd = min(segmentStart + chunknLocations, location - x + nx)
         let nFileTime = timeOffsets.file.count
+
+        // Fast path: process-wide inode+mtime-keyed cache for local 3D files.
+        if let globalCache = globalDecodedChunks, globalCache.isEnabled, directory.remote == nil {
+            var needsOpen = false
+            if let omFile = series.chunkReaders[timeChunk] {
+                if let identity = omFile.localIdentity {
+                    if let done = try await readFromGlobalCache(globalCache: globalCache, series: series, omFile: omFile, identity: identity, segmentStart: segmentStart, segmentEnd: segmentEnd, location: location, level: level, timeOffsets: timeOffsets, into: &out, nTime: nTime) {
+                        if done {
+                            return
+                        }
+                    } else {
+                        // Stale file read; drop cached reader and reopen once below.
+                        series.chunkReaders.removeValue(forKey: timeChunk)
+                        needsOpen = true
+                    }
+                }
+            } else {
+                needsOpen = true
+            }
+            if needsOpen {
+                let outcome = try await directory.withChunk(index: timeChunk, payloadType: OmFileType.self) { omFile -> Bool in
+                    series.chunkReaders[timeChunk] = omFile
+                    guard let identity = omFile.localIdentity else {
+                        return false
+                    }
+                    return (try await readFromGlobalCache(globalCache: globalCache, series: series, omFile: omFile, identity: identity, segmentStart: segmentStart, segmentEnd: segmentEnd, location: location, level: level, timeOffsets: timeOffsets, into: &out, nTime: nTime)) ?? false
+                }
+                if outcome == true {
+                    return
+                }
+            }
+        }
+
         let key = DecodedChunkCache.SegmentKey(seriesId: series.seriesId, timeChunk: timeChunk, segmentStart: segmentStart, fileTimeLower: timeOffsets.file.lowerBound, fileTimeUpper: timeOffsets.file.upperBound)
         var segment = decodedChunks.getSegment(key)
         if segment == nil {
@@ -389,9 +426,75 @@ struct OmFileSplitter {
             return
         }
         let source = (location - segmentStart) * nFileTime
-        for i in 0 ..< nFileTime {
-            out[timeOffsets.array.lowerBound + i] = segment[source + i]
+        segment.withUnsafeBufferPointer { src in
+            out.withUnsafeMutableBufferPointer { dst in
+                dst.baseAddress!.advanced(by: timeOffsets.array.lowerBound).update(from: src.baseAddress!.advanced(by: source), count: nFileTime)
+            }
         }
+    }
+
+    /// Returns `true` if handled via global cache, `false` to fall back to per-request cache, or `nil` on stale file read.
+    private func readFromGlobalCache(globalCache: GlobalDecodedChunkCache, series: DecodedChunkCache.ResolvedSeries, omFile: OmFileLocalRemoteOmReader, identity: OmFileLocalRemoteOmReader.LocalFileIdentity, segmentStart: Int, segmentEnd: Int, location: Int, level: Int, timeOffsets: (file: Range<Int>, array: Range<Int>), into out: inout [Float], nTime: Int) async throws -> Bool? {
+        let gKey = GlobalDecodedChunkCache.Key(inode: identity.inode, mtimeNs: identity.mtimeNs, segmentStart: segmentStart)
+        let cellIdx = location - segmentStart
+        let count = timeOffsets.file.count
+
+        // 1-slot per-series MRU avoids shard mutex on consecutive cells in the same chunk.
+        if series.lastGlobalKey == gKey, let entry = series.lastGlobalEntry,
+           timeOffsets.file.upperBound <= entry.fileNTime, cellIdx < entry.cellCount {
+            let srcBase = cellIdx * entry.fileNTime + timeOffsets.file.lowerBound
+            entry.data.withUnsafeBufferPointer { src in
+                out.withUnsafeMutableBufferPointer { dst in
+                    dst.baseAddress!.advanced(by: timeOffsets.array.lowerBound).update(from: src.baseAddress!.advanced(by: srcBase), count: count)
+                }
+            }
+            return true
+        }
+
+        if let entry = globalCache.get(gKey),
+           timeOffsets.file.upperBound <= entry.fileNTime, cellIdx < entry.cellCount {
+            series.lastGlobalKey = gKey
+            series.lastGlobalEntry = entry
+            let srcBase = cellIdx * entry.fileNTime + timeOffsets.file.lowerBound
+            entry.data.withUnsafeBufferPointer { src in
+                out.withUnsafeMutableBufferPointer { dst in
+                    dst.baseAddress!.advanced(by: timeOffsets.array.lowerBound).update(from: src.baseAddress!.advanced(by: srcBase), count: count)
+                }
+            }
+            return true
+        }
+
+        guard omFile.reader.getDimensionsCount() == 3 else {
+            return false
+        }
+        let dimensions: InlineArray<3, UInt64> = omFile.reader.getDimensionsInline()
+        guard ny == dimensions[0], nx == dimensions[1] else {
+            return true
+        }
+        let fileNTime = Int(dimensions[2])
+        let cellCount = segmentEnd - segmentStart
+        guard fileNTime > 0, fileNTime <= 8192, timeOffsets.file.upperBound <= fileNTime,
+              cellCount * fileNTime * MemoryLayout<Float>.stride <= globalCache.shardMaxBytes else {
+            return false
+        }
+
+        var data = [Float](repeating: .nan, count: cellCount * fileNTime)
+        do {
+            try await omFile.reader.read3D(into: &data, ny: ny, nx: nx, nTime: fileNTime, nMembers: nMembers, location: segmentStart ..< segmentEnd, level: level, timeOffsets: (0 ..< fileNTime, 0 ..< fileNTime))
+        } catch where error.isStaleFileRead {
+            return nil
+        }
+        let entry = GlobalDecodedChunkCache.Entry(data: data, fileNTime: fileNTime, cellCount: cellCount)
+        globalCache.insert(gKey, entry)
+        series.lastGlobalKey = gKey
+        series.lastGlobalEntry = entry
+        let srcBase = cellIdx * fileNTime + timeOffsets.file.lowerBound
+        data.withUnsafeBufferPointer { src in
+            out.withUnsafeMutableBufferPointer { dst in
+                dst.baseAddress!.advanced(by: timeOffsets.array.lowerBound).update(from: src.baseAddress!.advanced(by: srcBase), count: count)
+            }
+        }
+        return true
     }
 
     private func readSegmentFromOmFile(_ omFile: OmFileLocalRemoteOmReader, segmentStart: Int, segmentEnd: Int, location: Int, level: Int, timeOffsets: (file: Range<Int>, array: Range<Int>), into out: inout [Float], nTime: Int, nFileTime: Int, decodedChunks: DecodedChunkCache, key: DecodedChunkCache.SegmentKey) async throws -> [Float] {

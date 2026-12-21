@@ -1,4 +1,120 @@
+import Foundation
 import Synchronization
+
+/// Process-wide cache of fully decoded local 3D time-series chunks, keyed by `(inode, mtimeNs, segmentStart)`.
+/// Sharded across 256 independent mutexes with FIFO eviction to eliminate lock contention across concurrent requests.
+/// Invalidated automatically when `sync` replaces a `.om` file atomically (new inode and/or mtime).
+final class GlobalDecodedChunkCache: Sendable {
+    static let shardCount = 256
+    private static let shardMask: UInt64 = UInt64(shardCount - 1)
+
+    static let shared = GlobalDecodedChunkCache(maxBytes: defaultMaxBytes())
+
+    private static func defaultMaxBytes() -> Int {
+        if let env = ProcessInfo.processInfo.environment["DECODED_CHUNK_CACHE_MB"],
+           let mb = Int(env) {
+            return max(0, mb) * 1024 * 1024
+        }
+        let subcommand = ProcessInfo.processInfo.arguments.dropFirst().first
+        if subcommand == nil || subcommand == "serve" {
+            return 1536 * 1024 * 1024
+        }
+        return 0
+    }
+
+    struct Key: Hashable, Sendable {
+        let inode: UInt64
+        let mtimeNs: Int64
+        let segmentStart: Int
+
+        static func shardHash(inode: UInt64, mtimeNs: Int64, segmentStart: Int) -> UInt64 {
+            var h = inode &* 0x9e3779b97f4a7c15
+            h ^= UInt64(bitPattern: mtimeNs) &* 0xbf58476d1ce4e5b9
+            h ^= UInt64(bitPattern: Int64(segmentStart)) &* 0x94d049bb133111eb
+            h ^= h >> 30
+            h = h &* 0xbf58476d1ce4e5b9
+            h ^= h >> 27
+            h = h &* 0x94d049bb133111eb
+            h ^= h >> 31
+            return h
+        }
+
+        func hash(into hasher: inout Hasher) {
+            hasher.combine(Self.shardHash(inode: inode, mtimeNs: mtimeNs, segmentStart: segmentStart))
+        }
+    }
+
+    struct Entry: Sendable {
+        let data: [Float]
+        let fileNTime: Int
+        let cellCount: Int
+    }
+
+    private struct ShardState {
+        var entries = [Key: Entry]()
+        var order = [Key]()
+        var oldest = 0
+        var bytes = 0
+    }
+
+    private final class Shard: Sendable {
+        let state = Mutex(ShardState())
+    }
+
+    private let shards: [Shard]
+    let maxBytes: Int
+    let shardMaxBytes: Int
+    let isEnabled: Bool
+
+    init(maxBytes: Int) {
+        self.maxBytes = max(0, maxBytes)
+        self.isEnabled = self.maxBytes > 0
+        self.shardMaxBytes = self.isEnabled ? max(1, (self.maxBytes + Self.shardCount - 1) / Self.shardCount) : 0
+        self.shards = self.isEnabled ? (0..<Self.shardCount).map { _ in Shard() } : []
+    }
+
+    func get(_ key: Key) -> Entry? {
+        guard isEnabled else { return nil }
+        let idx = Int(Key.shardHash(inode: key.inode, mtimeNs: key.mtimeNs, segmentStart: key.segmentStart) & Self.shardMask)
+        return shards[idx].state.withLock { $0.entries[key] }
+    }
+
+    func insert(_ key: Key, _ entry: Entry) {
+        guard isEnabled else { return }
+        let size = entry.data.count * MemoryLayout<Float>.stride
+        guard size > 0, size <= shardMaxBytes else { return }
+        let idx = Int(Key.shardHash(inode: key.inode, mtimeNs: key.mtimeNs, segmentStart: key.segmentStart) & Self.shardMask)
+        let maxShard = shardMaxBytes
+        shards[idx].state.withLock { state in
+            guard state.entries[key] == nil else {
+                return
+            }
+            state.entries[key] = entry
+            state.order.append(key)
+            state.bytes += size
+            while state.bytes > maxShard, state.oldest < state.order.count {
+                if let removed = state.entries.removeValue(forKey: state.order[state.oldest]) {
+                    state.bytes -= removed.data.count * MemoryLayout<Float>.stride
+                }
+                state.oldest += 1
+            }
+            if state.oldest >= 256, state.oldest * 2 >= state.order.count {
+                state.order.removeFirst(state.oldest)
+                state.oldest = 0
+            }
+        }
+    }
+
+    /// Total decoded bytes held across all shards.
+    var bytes: Int {
+        guard isEnabled else { return 0 }
+        var total = 0
+        for shard in shards {
+            total += shard.state.withLock { $0.bytes }
+        }
+        return total
+    }
+}
 
 /// Decoded time series of neighbouring grid cells, shared by all locations of one API request.
 ///
@@ -135,6 +251,9 @@ final class DecodedChunkCache: @unchecked Sendable {
         fileprivate(set) var seriesId: Int
         /// Local chunk readers already opened during this request, keyed by timeChunk.
         var chunkReaders = [Int: OmFileLocalRemoteOmReader]()
+        /// Single-slot MRU cache of the last global chunk hit for this series (avoids shard locks across adjacent locations).
+        var lastGlobalKey: GlobalDecodedChunkCache.Key?
+        var lastGlobalEntry: GlobalDecodedChunkCache.Entry?
 
         init(file: String, directory: OmFileSystemManager.SeriesDirectory?) {
             self.file = file
