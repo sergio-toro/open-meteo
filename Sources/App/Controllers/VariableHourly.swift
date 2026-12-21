@@ -988,6 +988,37 @@ enum VariableHourlyMappingKey: Hashable, Sendable {
             self = .height(variable.variable, level: variable.level)
         }
     }
+
+    @inlinable
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        switch (lhs, rhs) {
+        case (.surface(let l), .surface(let r)):
+            return l == r
+        case (.pressure(let lv, let ll, let ls), .pressure(let rv, let rl, let rs)):
+            return lv == rv && ll == rl && ls == rs
+        case (.height(let lv, let ll), .height(let rv, let rl)):
+            return lv == rv && ll == rl
+        default:
+            return false
+        }
+    }
+
+    @inlinable
+    func hash(into hasher: inout Hasher) {
+        let packed: Int
+        switch self {
+        case .surface(let v):
+            assert(MemoryLayout<ForecastSurfaceVariable>.size == 2)
+            packed = Int(unsafeBitCast(v, to: UInt16.self)) &<< 2
+        case .pressure(let v, let level, let isSpread):
+            assert(MemoryLayout<ForecastPressureVariableType>.size == 1)
+            packed = 1 | (isSpread ? 4 : 0) | (Int(unsafeBitCast(v, to: UInt8.self)) &<< 3) | (level &<< 10)
+        case .height(let v, let level):
+            assert(MemoryLayout<ForecastHeightVariableType>.size == 1)
+            packed = 2 | (Int(unsafeBitCast(v, to: UInt8.self)) &<< 3) | (level &<< 10)
+        }
+        hasher.combine(packed)
+    }
 }
 
 /// Settings of shared hourly mappings other than the reader type. Tilt and azimuth are 0 and `trueNorth` is nil.
