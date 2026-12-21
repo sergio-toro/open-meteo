@@ -29,6 +29,9 @@ struct GenericReaderOptions {
     /// Decoded chunks shared by the readers of one request. Set it per request: options may be shared by concurrent tasks.
     var decodedChunks: DecodedChunkCache? = nil
 
+    /// Raw grid-cell series shared by readers of one request hitting the same `(domain, position, lat, lon, run)`.
+    var gridCellPool: GridCellSeriesPool? = nil
+
     func validateRun(domain: any GenericDomain) async throws {
         guard let run else { return }
         guard try await domain.isRunAvailable(run: run.toTimestamp()) else {
@@ -52,6 +55,7 @@ struct GenericReaderOptions {
         self.tilt = tilt ?? 0
         self.azimuth = azimuth ?? 0
         self.run = run
+        self.gridCellPool = GridCellSeriesPool()
     }
 }
 

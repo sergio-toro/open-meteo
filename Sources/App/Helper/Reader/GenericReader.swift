@@ -138,6 +138,9 @@ struct GenericReader<Domain: GenericDomain, Variable: GenericVariable>: GenericR
     /// Selected and validated at initialization; shared by every read from this reader.
     let run: IsoDateTime?
 
+    /// Shared per-request pool of raw grid-cell series, propagated from `GenericReaderOptions`.
+    let gridCellPool: GridCellSeriesPool?
+
     var modelDtSeconds: Int {
         return domain.dtSeconds
     }
@@ -161,6 +164,7 @@ struct GenericReader<Domain: GenericDomain, Variable: GenericVariable>: GenericR
         self.modelLon = coords.longitude
         self.omFileSplitter = OmFileSplitter(domain, decodedChunks: options.decodedChunks)
         self.run = options.run
+        self.gridCellPool = options.gridCellPool
     }
 
     /// Return nil outside the grid. A missing requested run throws during initialization.
@@ -176,6 +180,7 @@ struct GenericReader<Domain: GenericDomain, Variable: GenericVariable>: GenericR
         self.modelElevation = gridpoint.gridElevation
         self.targetElevation = elevation.isNaN ? gridpoint.gridElevation.numeric : elevation
         self.run = options.run
+        self.gridCellPool = options.gridCellPool
 
         omFileSplitter = OmFileSplitter(domain, decodedChunks: options.decodedChunks)
 
@@ -203,23 +208,38 @@ struct GenericReader<Domain: GenericDomain, Variable: GenericVariable>: GenericR
         return try await omFileSplitter.readIfPresent(variable: variable, location: position..<position + 1, level: time.ensembleMemberLevel, time: time, run: run)
     }
     
-    /// Scale and apply elevation correction. Must be done after temporal interpolation to preserve scaling
-    private func scale(data: consuming [Float], isElevationCorrectable: Bool, unit: SiUnit) -> DataAndUnit {
+    /// True when this reader's target elevation differs from the model terrain elevation.
+    var appliesElevationCorrection: Bool {
+        !modelElevation.numeric.isNaN && !targetElevation.isNaN && targetElevation != modelElevation.numeric
+    }
+
+    /// Apply temperature lapse-rate correction for this reader's target elevation.
+    /// Does not mutate shared storage (copy-on-write when `data.data` is shared in `GridCellSeriesPool`).
+    func correctElevation(_ data: DataAndUnit, isElevationCorrectable: Bool) -> DataAndUnit {
+        guard isElevationCorrectable, data.unit == .celsius, appliesElevationCorrection else {
+            return data
+        }
+        let delta = (modelElevation.numeric - targetElevation) * 0.0065
+        var values = data.data
+        for i in values.indices {
+            // correct temperature by 0.65° per 100 m elevation
+            values[i] += delta
+        }
+        return DataAndUnit(values, data.unit)
+    }
+
+    /// Scale units without applying location-specific elevation correction.
+    /// Must be done after temporal interpolation to preserve scaling.
+    private func scaleUnits(data: consuming [Float], unit: SiUnit) -> DataAndUnit {
         if unit == .pascal {
             return DataAndUnit(data.map({ $0 / 100 }), .hectopascal)
-        }
-
-        if isElevationCorrectable && unit == .celsius && !modelElevation.numeric.isNaN && !targetElevation.isNaN && targetElevation != modelElevation.numeric {
-            for i in data.indices {
-                // correct temperature by 0.65° per 100 m elevation
-                data[i] += (modelElevation.numeric - targetElevation) * 0.0065
-            }
         }
         return DataAndUnit(data, unit)
     }
 
-    /// Read data and interpolate if required
-    func readAndInterpolate(variable: Variable, time: TimerangeDtAndSettings) async throws -> DataAndUnit {
+    /// Read and temporally interpolate data for the grid cell without elevation correction.
+    /// Depends only on `(domain, position, modelLat, modelLon, run)` so it can be shared via `GridCellSeriesPool`.
+    func readAndInterpolateGridCell(variable: Variable, time: TimerangeDtAndSettings) async throws -> DataAndUnit {
         guard variable.supportsTimeRange(time.time) else {
             return DataAndUnit(Array(repeating: .nan, count: time.time.count), variable.unit)
         }
@@ -231,7 +251,7 @@ struct GenericReader<Domain: GenericDomain, Variable: GenericVariable>: GenericR
             guard let data = try await readRaw(variable: variable, time: time) else {
                 return missing
             }
-            return scale(data: data, isElevationCorrectable: variable.isElevationCorrectable, unit: variable.unit)
+            return scaleUnits(data: data, unit: variable.unit)
         }
         let interpolationType = variable.interpolation
 
@@ -242,7 +262,7 @@ struct GenericReader<Domain: GenericDomain, Variable: GenericVariable>: GenericR
                 return missing
             }
             let aggregated = data.aggregate(type: interpolationType, timeOld: timeRead, timeNew: time.time)
-            return scale(data: aggregated, isElevationCorrectable: variable.isElevationCorrectable, unit: variable.unit)
+            return scaleUnits(data: aggregated, unit: variable.unit)
         }
 
         // Interpolate data
@@ -251,7 +271,13 @@ struct GenericReader<Domain: GenericDomain, Variable: GenericVariable>: GenericR
             return missing
         }
         let interpolated = data.interpolate(type: interpolationType, timeOld: timeLow, timeNew: time.time, latitude: modelLat, longitude: modelLon, scalefactor: variable.scalefactor)
-        return scale(data: interpolated, isElevationCorrectable: variable.isElevationCorrectable, unit: variable.unit)
+        return scaleUnits(data: interpolated, unit: variable.unit)
+    }
+
+    /// Read data and interpolate if required
+    func readAndInterpolate(variable: Variable, time: TimerangeDtAndSettings) async throws -> DataAndUnit {
+        let cellData = try await readAndInterpolateGridCell(variable: variable, time: time)
+        return correctElevation(cellData, isElevationCorrectable: variable.isElevationCorrectable)
     }
 
     func get(variable: Variable, time: TimerangeDtAndSettings) async throws -> DataAndUnit {

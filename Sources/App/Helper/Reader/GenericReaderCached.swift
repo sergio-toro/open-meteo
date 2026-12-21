@@ -4,6 +4,9 @@ import Foundation
 final class GenericReaderCached<Domain: GenericDomain, Variable: GenericVariable>: GenericReaderProtocol where Variable: Hashable {
     private var cache: [VariableAndTime: DataAndUnit]
     private var prefetched: Set<VariableAndTime>
+    private let pool: GridCellSeriesPool?
+    private let cellKey: GridCellSeriesPool.Key?
+    private var cell: GridCellSeries<VariableAndTime>?
     let reader: GenericReader<Domain, Variable>
 
     /// Used as key for cache
@@ -45,19 +48,69 @@ final class GenericReaderCached<Domain: GenericDomain, Variable: GenericVariable
         self.reader = reader
         self.cache = .init()
         self.prefetched = .init()
+        if let pool = reader.gridCellPool {
+            let key = GridCellSeriesPool.Key(
+                reader: ObjectIdentifier(Self.self),
+                domain: reader.domain.domainRegistry,
+                position: reader.position,
+                latitude: reader.modelLat.bitPattern,
+                longitude: reader.modelLon.bitPattern,
+                run: reader.run?.date ?? 0
+            )
+            self.pool = pool
+            self.cellKey = key
+            self.cell = pool.register(key, seriesKey: VariableAndTime.self)
+        } else {
+            self.pool = nil
+            self.cellKey = nil
+            self.cell = nil
+        }
+    }
+
+    deinit {
+        if let cell, let key = cellKey, cell.release() {
+            pool?.remove(key)
+        }
     }
 
     func get(variable: Variable, time: TimerangeDtAndSettings) async throws -> DataAndUnit {
         let key = VariableAndTime(variable: variable, time: time)
+        if !cache.isEmpty, let value = cache[key] {
+            return value
+        }
+        if let cell, cell.everShared {
+            if let shared = cell.get(key) {
+                return resolveFromCell(shared, key: key, isElevationCorrectable: variable.isElevationCorrectable)
+            }
+            let raw = try await reader.readAndInterpolateGridCell(variable: variable, time: time)
+            if cell.isShared {
+                cell.insert(key, raw)
+                return resolveFromCell(raw, key: key, isElevationCorrectable: variable.isElevationCorrectable)
+            }
+            let result = reader.correctElevation(raw, isElevationCorrectable: variable.isElevationCorrectable)
+            insertLocal(key, result)
+            return result
+        }
+        let data = try await reader.get(variable: variable, time: time)
+        insertLocal(key, data)
+        return data
+    }
+
+    private func resolveFromCell(_ shared: DataAndUnit, key: VariableAndTime, isElevationCorrectable: Bool) -> DataAndUnit {
+        guard isElevationCorrectable, shared.unit == .celsius, reader.appliesElevationCorrection else {
+            return shared
+        }
+        let corrected = reader.correctElevation(shared, isElevationCorrectable: true)
+        insertLocal(key, corrected)
+        return corrected
+    }
+
+    private func insertLocal(_ key: VariableAndTime, _ data: DataAndUnit) {
         if cache.isEmpty {
             // Requests read tens of raw variables per reader. Avoid growing the table in many small steps.
             cache.reserveCapacity(Self.initialCapacity)
-        } else if let value = cache[key] {
-            return value
         }
-        let data = try await reader.get(variable: variable, time: time)
         cache[key] = data
-        return data
     }
 
     /// Capacity reserved on the first read
@@ -67,6 +120,12 @@ final class GenericReaderCached<Domain: GenericDomain, Variable: GenericVariable
     func releaseCache() {
         cache.removeAll()
         prefetched.removeAll()
+        if let cell, let key = cellKey {
+            self.cell = nil
+            if cell.release() {
+                pool?.remove(key)
+            }
+        }
     }
 
     func getStatic(type: ReaderStaticVariable) async throws -> Float? {
@@ -75,6 +134,14 @@ final class GenericReaderCached<Domain: GenericDomain, Variable: GenericVariable
 
     func prefetchData(variable: Variable, time: TimerangeDtAndSettings) async throws {
         let key = VariableAndTime(variable: variable, time: time)
+        if let cell, cell.everShared {
+            guard !cell.containsSeriesOrPrefetched(key) else {
+                return
+            }
+            try await reader.prefetchData(variable: variable, time: time)
+            cell.markPrefetched(key)
+            return
+        }
         guard cache[key] == nil, !prefetched.contains(key) else {
             return
         }
