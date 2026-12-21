@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import App
+@testable import OmFileIO
 
 @Suite struct OmFileSplitterReadTests {
     /// 15 columns with 6 locations per chunk: two full chunks and one partial chunk per row
@@ -146,26 +147,106 @@ import Testing
         #expect(cache.get(key(2999))?.count == 100)
     }
 
+    @Test func globalCacheSharesDifferentTimeOffsetsAcrossRequests() async throws {
+        let written = try await writeTestData()
+        defer { written.remove() }
+        let globalCache = GlobalDecodedChunkCache(maxBytes: 16 * 1024 * 1024)
+        var req1 = OmFileSplitter(domain, decodedChunks: DecodedChunkCache())
+        req1.globalDecodedChunks = globalCache
+        var req2 = OmFileSplitter(domain, decodedChunks: DecodedChunkCache())
+        req2.globalDecodedChunks = globalCache
+        let single = OmFileSplitter(domain)
+        let start = written.time.range.lowerBound
+        let shortWindow = TimerangeDt(start: start.add(hours: 1), nTime: 4, dtSeconds: 3600)
+        let wideWindow = TimerangeDt(start: start.add(hours: -2), nTime: 16, dtSeconds: 3600)
+        let tailWindow = TimerangeDt(start: start.add(hours: 6), nTime: 6, dtSeconds: 3600)
+
+        for location in 0..<domain.grid.count {
+            let a = try await req1.read(variable: written.variable, location: location..<location + 1, level: 0, time: shortWindow.toSettings())
+            let b = try await single.read(variable: written.variable, location: location..<location + 1, level: 0, time: shortWindow.toSettings())
+            #expect(a.map(\.bitPattern) == b.map(\.bitPattern))
+        }
+        #expect(globalCache.bytes > 0)
+
+        // Second request with distinct time offsets reuses the full cached chunks
+        for location in (0..<domain.grid.count).reversed() {
+            for window in [wideWindow, tailWindow] {
+                let a = try await req2.read(variable: written.variable, location: location..<location + 1, level: 0, time: window.toSettings())
+                let b = try await single.read(variable: written.variable, location: location..<location + 1, level: 0, time: window.toSettings())
+                #expect(a.map(\.bitPattern) == b.map(\.bitPattern), "location \(location) time \(window.prettyString())")
+                #expect(a.map(\.bitPattern) == written.expected(location: location, time: window).map(\.bitPattern))
+            }
+        }
+    }
+
+    @Test func globalCacheInvalidatesWhenFileReplaced() async throws {
+        let written = try await writeTestData(valueOffset: 0)
+        defer { written.remove() }
+        let globalCache = GlobalDecodedChunkCache(maxBytes: 16 * 1024 * 1024)
+        var req1 = OmFileSplitter(domain, decodedChunks: DecodedChunkCache())
+        req1.globalDecodedChunks = globalCache
+        let time = written.time.toSettings()
+
+        let first = try await req1.read(variable: written.variable, location: 3..<4, level: 0, time: time)
+        #expect(first == written.expected(location: 3, time: written.time))
+        #expect(globalCache.bytes > 0)
+
+        // Rewrite the same variable with a new offset (atomic linkTemporary -> new inode/mtime)
+        _ = try await writeTestData(valueOffset: 1000, existingVariable: written.variable, existingTime: written.time)
+        await OmFileSystemManager.instance.localFileSystem.updateRecursivelyIfRequired(now: Timestamp.now().add(OmFileSystemLocal.revalidateBackgroundInterval + 1))
+        OmFileSystemManager.instance.removeExpiredLocalSeries(now: .max)
+
+        var req2 = OmFileSplitter(domain, decodedChunks: DecodedChunkCache())
+        req2.globalDecodedChunks = globalCache
+        let updated = try await req2.read(variable: written.variable, location: 3..<4, level: 0, time: time)
+        let expectedUpdated = written.expected(location: 3, time: written.time).map { $0.isNaN ? $0 : $0 + 1000 }
+        #expect(updated.map(\.bitPattern) == expectedUpdated.map(\.bitPattern))
+    }
+
+    @Test func globalCacheIsBounded() {
+        // 256 KiB total -> 1 KiB per shard across 256 shards
+        let cache = GlobalDecodedChunkCache(maxBytes: 256 * 1024)
+        func key(_ i: Int) -> GlobalDecodedChunkCache.Key {
+            .init(inode: UInt64(i + 1), mtimeNs: 1_700_000_000_000_000_000, segmentStart: 0)
+        }
+        let small = GlobalDecodedChunkCache.Entry(data: [Float](repeating: 1, count: 64), fileNTime: 64, cellCount: 1) // 256 B
+        for i in 0..<2000 {
+            cache.insert(key(i), small)
+        }
+        #expect(cache.bytes <= cache.maxBytes)
+        #expect(cache.bytes > 0)
+        // Entry larger than shardMaxBytes (1 KiB) is rejected
+        let oversized = GlobalDecodedChunkCache.Entry(data: [Float](repeating: 2, count: 512), fileNTime: 512, cellCount: 1)
+        cache.insert(key(9999), oversized)
+        #expect(cache.get(key(9999)) == nil)
+        // Inserting an existing key keeps the first entry
+        cache.insert(key(1999), GlobalDecodedChunkCache.Entry(data: [42], fileNTime: 1, cellCount: 1))
+        #expect(cache.get(key(1999))?.data.count == 64)
+    }
+
     /// Write 12 hourly steps for every location, crossing the border between two time chunks
-    private func writeTestData() async throws -> WrittenTestData {
+    private func writeTestData(valueOffset: Int = 0, existingVariable: SplitterTestVariable? = nil, existingTime: TimerangeDt? = nil) async throws -> WrittenTestData {
         let splitter = OmFileSplitter(domain)
         let hour = Timestamp(2026, 11, 17).timeIntervalSince1970 / 3600
         let chunkBorder = Timestamp((hour / domain.omFileLength + 1) * domain.omFileLength * 3600)
-        let time = TimerangeDt(start: chunkBorder.add(hours: -6), nTime: 12, dtSeconds: 3600)
-        let variable = SplitterTestVariable(file: "__splitter_read_\(UUID().uuidString)")
+        let time = existingTime ?? TimerangeDt(start: chunkBorder.add(hours: -6), nTime: 12, dtSeconds: 3600)
+        let variable = existingVariable ?? SplitterTestVariable(file: "__splitter_read_\(UUID().uuidString)")
         let nx = domain.grid.nx
         try await splitter.updateFromTimeOrientedStreaming3D(variable: variable.omFileName.file, run: time.range.lowerBound, time: time, scalefactor: 1, onlyGeneratePreviousDays: false) { y, x, _ in
             var data = [Float]()
             for row in y {
                 for column in x {
                     for t in 0..<time.count {
-                        data.append(Float((Int(row) * nx + Int(column)) * 100 + t))
+                        data.append(Float((Int(row) * nx + Int(column)) * 100 + t + valueOffset))
                     }
                 }
             }
             return ArraySlice(data)
         }
         let written = WrittenTestData(domain: domain, variable: variable, time: time)
+        if existingVariable != nil {
+            return written
+        }
         // Directory listings are cached for a few seconds. Wait until both time chunks are visible.
         for _ in 0..<30 {
             if let directory = try await OmFileSystemManager.instance.getSeriesDirectory(domain: domain.domainRegistry, variable: variable.omFileName.file, ensembleMember: 0, previousDay: 0), directory.chunkRange.count == 2 {
