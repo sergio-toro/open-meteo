@@ -179,7 +179,14 @@ extension Request {
     }
     
     func parseApiParams() throws -> ApiQueryParameter {
-        self.method == .POST ? try self.content.decode(ApiQueryParameter.self) : try self.query.decode(ApiQueryParameter.self)
+        if self.method == .POST {
+            return try self.content.decode(ApiQueryParameter.self)
+        }
+        if let rawQuery = self.url.query,
+           let fast = try ApiQueryParameter(fastGetQuery: rawQuery) {
+            return fast
+        }
+        return try self.query.decode(ApiQueryParameter.self)
     }
 
     /// http or https. Checks X-Forwarded-Proto

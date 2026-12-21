@@ -151,8 +151,8 @@ struct ApiQueryParameter: Content, ApiUnitsSelectable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        latitude = try (try? c.decodeIfPresent([Float].self, forKey: .latitude)) ?? Float.load(commaSeparatedOptional: c.decodeIfPresent([String].self, forKey: .latitude)) ?? []
-        longitude = try (try? c.decodeIfPresent([Float].self, forKey: .longitude)) ?? Float.load(commaSeparatedOptional: c.decodeIfPresent([String].self, forKey: .longitude)) ?? []
+        latitude = try Self.decodeFloatArray(c, forKey: .latitude)
+        longitude = try Self.decodeFloatArray(c, forKey: .longitude)
         minutely_15 = try c.decodeIfPresent([String].self, forKey: .minutely_15)
         current = try c.decodeIfPresent([String].self, forKey: .current)
         hourly = try c.decodeIfPresent([String].self, forKey: .hourly)
@@ -161,8 +161,8 @@ struct ApiQueryParameter: Content, ApiUnitsSelectable {
         monthly = try c.decodeIfPresent([String].self, forKey: .monthly)
         six_hourly = try c.decodeIfPresent([String].self, forKey: .six_hourly)
         current_weather = try c.decodeIfPresent(Bool.self, forKey: .current_weather) ?? false
-        elevation = try (try? c.decodeIfPresent([Float].self, forKey: .elevation)) ?? Float.load(commaSeparatedOptional: c.decodeIfPresent([String].self, forKey: .elevation)) ?? []
-        location_id = try (try? c.decodeIfPresent([Int].self, forKey: .location_id)) ?? Int.load(commaSeparatedOptional: c.decodeIfPresent([String].self, forKey: .location_id)) ?? []
+        elevation = try Self.decodeFloatArray(c, forKey: .elevation)
+        location_id = try Self.decodeIntArray(c, forKey: .location_id)
         timezone = try TimeZoneOrAuto.load(commaSeparatedOptional: c.decodeIfPresent([String].self, forKey: .timezone)) ?? []
         temperature_unit = try c.decodeIfPresent(TemperatureUnit.self, forKey: .temperature_unit)
         windspeed_unit = try c.decodeIfPresent(WindspeedUnit.self, forKey: .windspeed_unit)
@@ -190,7 +190,7 @@ struct ApiQueryParameter: Content, ApiUnitsSelectable {
         domains = try c.decodeIfPresent(CamsApiDomain.self, forKey: .domains)
         run = try c.decodeIfPresent(IsoDateTime.self, forKey: .run)
 
-        bounding_box = try (try? c.decodeIfPresent([Float].self, forKey: .bounding_box)) ?? Float.load(commaSeparatedOptional: c.decodeIfPresent([String].self, forKey: .bounding_box)) ?? []
+        bounding_box = try Self.decodeFloatArray(c, forKey: .bounding_box)
         ensemble = try c.decodeIfPresent(Bool.self, forKey: .ensemble) ?? false
         start_date = try c.decodeIfPresent([String].self, forKey: .start_date).map(IsoDate.load) ?? []
         end_date = try c.decodeIfPresent([String].self, forKey: .end_date).map(IsoDate.load) ?? []
@@ -219,6 +219,588 @@ struct ApiQueryParameter: Content, ApiUnitsSelectable {
                 throw ForecastApiError.parameterMustNotBeSet(name: "end_minutely_15")
             }
         }
+    }
+
+    private static func decodeFloatArray<K: CodingKey>(_ c: KeyedDecodingContainer<K>, forKey key: K) throws -> [Float] {
+        if let strings = try? c.decodeIfPresent([String].self, forKey: key) {
+            return try Float.load(commaSeparatedOptional: strings) ?? []
+        }
+        return try c.decodeIfPresent([Float].self, forKey: key) ?? []
+    }
+
+    private static func decodeIntArray<K: CodingKey>(_ c: KeyedDecodingContainer<K>, forKey key: K) throws -> [Int] {
+        if let strings = try? c.decodeIfPresent([String].self, forKey: key) {
+            return try Int.load(commaSeparatedOptional: strings) ?? []
+        }
+        return try c.decodeIfPresent([Int].self, forKey: key) ?? []
+    }
+
+    /// Fast single-pass parser for standard GET query strings, bypassing Vapor's
+    /// `URLEncodedFormDecoder` AST allocation and `DecodingError` throws.
+    /// Returns `nil` to fall back cleanly to the standard decoder on any
+    /// bracket syntax, unexpected percent-escape, unknown key, or parse error.
+    init?(fastGetQuery rawQuery: String) throws {
+        if rawQuery.isEmpty {
+            return nil
+        }
+
+        var latitude = [Float]()
+        var longitude = [Float]()
+        var minutely_15: [String]?
+        var current: [String]?
+        var hourly: [String]?
+        var daily: [String]?
+        var weekly: [String]?
+        var monthly: [String]?
+        var six_hourly: [String]?
+        var current_weather: Bool?
+        var elevation = [Float]()
+        var location_id = [Int]()
+        var timezone = [TimeZoneOrAuto]()
+        var temperature_unit: TemperatureUnit?
+        var windspeed_unit: WindspeedUnit?
+        var wind_speed_unit: WindspeedUnit?
+        var precipitation_unit: PrecipitationUnit?
+        var length_unit: LengthUnit?
+        var timeformat: Timeformat?
+        var temporal_resolution: ApiTemporalResolution?
+        var bounding_box = [Float]()
+        var past_days: Int?
+        var past_hours: Int?
+        var past_minutely_15: Int?
+        var forecast_days: Int?
+        var forecast_hours: Int?
+        var forecast_minutely_15: Int?
+        var initial_hours: Int?
+        var initial_minutely_15: Int?
+        var format: ForecastResultFormat?
+        var location_information: OutputLocationInformation?
+        var models: [String]?
+        var cell_selection: GridSelectionMode?
+        var apikey: String?
+        var tilt: Float?
+        var azimuth: Float?
+        var disable_bias_correction: Bool?
+        var ensemble: Bool?
+        var domains: CamsApiDomain?
+        var start_date = [IsoDate]()
+        var end_date = [IsoDate]()
+        var run: IsoDateTime?
+        var start_hour = [IsoDateTime]()
+        var end_hour = [IsoDateTime]()
+        var start_minutely_15 = [IsoDateTime]()
+        var end_minutely_15 = [IsoDateTime]()
+
+        let utf8 = rawQuery.utf8
+        var pos = utf8.startIndex
+        let end = utf8.endIndex
+
+        while pos < end {
+            // Find end of key=value pair ('&').
+            var pairEnd = pos
+            while pairEnd < end && utf8[pairEnd] != 0x26 { // '&'
+                let b = utf8[pairEnd]
+                if b == 0x2B { // '+' -> let standard decoder handle space decoding
+                    return nil
+                }
+                pairEnd = utf8.index(after: pairEnd)
+            }
+            if pairEnd == pos {
+                pos = utf8.index(after: pairEnd)
+                continue
+            }
+
+            // Find '=' separating key and value.
+            var eqIdx = pos
+            while eqIdx < pairEnd && utf8[eqIdx] != 0x3D { // '='
+                let b = utf8[eqIdx]
+                if b == 0x5B || b == 0x5D || b == 0x25 { // '[', ']', '%'
+                    return nil
+                }
+                eqIdx = utf8.index(after: eqIdx)
+            }
+            if eqIdx == pairEnd || eqIdx == pos {
+                return nil
+            }
+            let valStart = utf8.index(after: eqIdx)
+            if valStart == pairEnd {
+                return nil
+            }
+
+            let key = rawQuery[pos..<eqIdx]
+            let valRange = valStart..<pairEnd
+
+            switch key {
+            case "latitude":
+                if !Self.parseFloatList(rawQuery, range: valRange, into: &latitude) { return nil }
+            case "longitude":
+                if !Self.parseFloatList(rawQuery, range: valRange, into: &longitude) { return nil }
+            case "elevation":
+                if !Self.parseFloatList(rawQuery, range: valRange, into: &elevation) { return nil }
+            case "bounding_box":
+                if !Self.parseFloatList(rawQuery, range: valRange, into: &bounding_box) { return nil }
+            case "location_id":
+                if !Self.parseIntList(rawQuery, range: valRange, into: &location_id) { return nil }
+            case "hourly":
+                guard let s = Self.decodeQueryString(rawQuery, range: valRange, allowComma: true, allowSlash: false, allowColon: false) else { return nil }
+                if hourly == nil { hourly = [s] } else { hourly!.append(s) }
+            case "daily":
+                guard let s = Self.decodeQueryString(rawQuery, range: valRange, allowComma: true, allowSlash: false, allowColon: false) else { return nil }
+                if daily == nil { daily = [s] } else { daily!.append(s) }
+            case "models":
+                guard let s = Self.decodeQueryString(rawQuery, range: valRange, allowComma: true, allowSlash: false, allowColon: false) else { return nil }
+                if models == nil { models = [s] } else { models!.append(s) }
+            case "minutely_15":
+                guard let s = Self.decodeQueryString(rawQuery, range: valRange, allowComma: true, allowSlash: false, allowColon: false) else { return nil }
+                if minutely_15 == nil { minutely_15 = [s] } else { minutely_15!.append(s) }
+            case "current":
+                guard let s = Self.decodeQueryString(rawQuery, range: valRange, allowComma: true, allowSlash: false, allowColon: false) else { return nil }
+                if current == nil { current = [s] } else { current!.append(s) }
+            case "weekly":
+                guard let s = Self.decodeQueryString(rawQuery, range: valRange, allowComma: true, allowSlash: false, allowColon: false) else { return nil }
+                if weekly == nil { weekly = [s] } else { weekly!.append(s) }
+            case "monthly":
+                guard let s = Self.decodeQueryString(rawQuery, range: valRange, allowComma: true, allowSlash: false, allowColon: false) else { return nil }
+                if monthly == nil { monthly = [s] } else { monthly!.append(s) }
+            case "six_hourly":
+                guard let s = Self.decodeQueryString(rawQuery, range: valRange, allowComma: true, allowSlash: false, allowColon: false) else { return nil }
+                if six_hourly == nil { six_hourly = [s] } else { six_hourly!.append(s) }
+            case "timezone":
+                if !(try Self.parseTimezoneList(rawQuery, range: valRange, into: &timezone)) { return nil }
+            case "format":
+                guard format == nil, let v = Self.parseRawEnum(ForecastResultFormat.self, rawQuery, range: valRange) else { return nil }
+                format = v
+            case "wind_speed_unit":
+                guard wind_speed_unit == nil, let v = Self.parseRawEnum(WindspeedUnit.self, rawQuery, range: valRange) else { return nil }
+                wind_speed_unit = v
+            case "windspeed_unit":
+                guard windspeed_unit == nil, let v = Self.parseRawEnum(WindspeedUnit.self, rawQuery, range: valRange) else { return nil }
+                windspeed_unit = v
+            case "temperature_unit":
+                guard temperature_unit == nil, let v = Self.parseRawEnum(TemperatureUnit.self, rawQuery, range: valRange) else { return nil }
+                temperature_unit = v
+            case "precipitation_unit":
+                guard precipitation_unit == nil, let v = Self.parseRawEnum(PrecipitationUnit.self, rawQuery, range: valRange) else { return nil }
+                precipitation_unit = v
+            case "length_unit":
+                guard length_unit == nil, let v = Self.parseRawEnum(LengthUnit.self, rawQuery, range: valRange) else { return nil }
+                length_unit = v
+            case "timeformat":
+                guard timeformat == nil, let v = Self.parseRawEnum(Timeformat.self, rawQuery, range: valRange) else { return nil }
+                timeformat = v
+            case "temporal_resolution":
+                guard temporal_resolution == nil, let v = Self.parseRawEnum(ApiTemporalResolution.self, rawQuery, range: valRange) else { return nil }
+                temporal_resolution = v
+            case "location_information":
+                guard location_information == nil, let v = Self.parseRawEnum(OutputLocationInformation.self, rawQuery, range: valRange) else { return nil }
+                location_information = v
+            case "cell_selection":
+                guard cell_selection == nil, let v = Self.parseRawEnum(GridSelectionMode.self, rawQuery, range: valRange) else { return nil }
+                cell_selection = v
+            case "domains":
+                guard domains == nil, let v = Self.parseRawEnum(CamsApiDomain.self, rawQuery, range: valRange) else { return nil }
+                domains = v
+            case "past_days":
+                guard past_days == nil, let v = Self.parsePlainInt(rawQuery, range: valRange) else { return nil }
+                past_days = v
+            case "past_hours":
+                guard past_hours == nil, let v = Self.parsePlainInt(rawQuery, range: valRange) else { return nil }
+                past_hours = v
+            case "past_minutely_15":
+                guard past_minutely_15 == nil, let v = Self.parsePlainInt(rawQuery, range: valRange) else { return nil }
+                past_minutely_15 = v
+            case "forecast_days":
+                guard forecast_days == nil, let v = Self.parsePlainInt(rawQuery, range: valRange) else { return nil }
+                forecast_days = v
+            case "forecast_hours":
+                guard forecast_hours == nil, let v = Self.parsePlainInt(rawQuery, range: valRange) else { return nil }
+                forecast_hours = v
+            case "forecast_minutely_15":
+                guard forecast_minutely_15 == nil, let v = Self.parsePlainInt(rawQuery, range: valRange) else { return nil }
+                forecast_minutely_15 = v
+            case "initial_hours":
+                guard initial_hours == nil, let v = Self.parsePlainInt(rawQuery, range: valRange) else { return nil }
+                initial_hours = v
+            case "initial_minutely_15":
+                guard initial_minutely_15 == nil, let v = Self.parsePlainInt(rawQuery, range: valRange) else { return nil }
+                initial_minutely_15 = v
+            case "current_weather":
+                guard current_weather == nil, let v = Self.parsePlainBool(rawQuery, range: valRange) else { return nil }
+                current_weather = v
+            case "disable_bias_correction":
+                guard disable_bias_correction == nil, let v = Self.parsePlainBool(rawQuery, range: valRange) else { return nil }
+                disable_bias_correction = v
+            case "ensemble":
+                guard ensemble == nil, let v = Self.parsePlainBool(rawQuery, range: valRange) else { return nil }
+                ensemble = v
+            case "tilt":
+                guard tilt == nil, let v = Self.parsePlainFloat(rawQuery, range: valRange) else { return nil }
+                tilt = v
+            case "azimuth":
+                guard azimuth == nil, let v = Self.parsePlainFloat(rawQuery, range: valRange) else { return nil }
+                azimuth = v
+            case "apikey":
+                guard apikey == nil, let s = Self.decodeQueryString(rawQuery, range: valRange, allowComma: false, allowSlash: false, allowColon: false) else { return nil }
+                apikey = s
+            case "start_date":
+                if !Self.parseIsoDateList(rawQuery, range: valRange, into: &start_date) { return nil }
+            case "end_date":
+                if !Self.parseIsoDateList(rawQuery, range: valRange, into: &end_date) { return nil }
+            case "start_hour":
+                if !Self.parseIsoDateTimeList(rawQuery, range: valRange, into: &start_hour) { return nil }
+            case "end_hour":
+                if !Self.parseIsoDateTimeList(rawQuery, range: valRange, into: &end_hour) { return nil }
+            case "start_minutely_15":
+                if !Self.parseIsoDateTimeList(rawQuery, range: valRange, into: &start_minutely_15) { return nil }
+            case "end_minutely_15":
+                if !Self.parseIsoDateTimeList(rawQuery, range: valRange, into: &end_minutely_15) { return nil }
+            case "run":
+                guard run == nil,
+                      let s = Self.decodeQueryString(rawQuery, range: valRange, allowComma: false, allowSlash: false, allowColon: true),
+                      let dt = try? IsoDateTime(fromIsoString: s) else { return nil }
+                run = dt
+            default:
+                return nil
+            }
+
+            if pairEnd < end {
+                pos = utf8.index(after: pairEnd)
+            } else {
+                break
+            }
+        }
+
+        if run != nil {
+            guard start_date.isEmpty else {
+                throw ForecastApiError.parameterMustNotBeSet(name: "start_date")
+            }
+            guard end_date.isEmpty else {
+                throw ForecastApiError.parameterMustNotBeSet(name: "end_date")
+            }
+            guard start_hour.isEmpty else {
+                throw ForecastApiError.parameterMustNotBeSet(name: "start_hour")
+            }
+            guard end_hour.isEmpty else {
+                throw ForecastApiError.parameterMustNotBeSet(name: "end_hour")
+            }
+            guard start_minutely_15.isEmpty else {
+                throw ForecastApiError.parameterMustNotBeSet(name: "start_minutely_15")
+            }
+            guard end_minutely_15.isEmpty else {
+                throw ForecastApiError.parameterMustNotBeSet(name: "end_minutely_15")
+            }
+        }
+
+        self.latitude = latitude
+        self.longitude = longitude
+        self.minutely_15 = minutely_15
+        self.current = current
+        self.hourly = hourly
+        self.daily = daily
+        self.weekly = weekly
+        self.monthly = monthly
+        self.six_hourly = six_hourly
+        self.current_weather = current_weather ?? false
+        self.elevation = elevation
+        self.location_id = location_id
+        self.timezone = timezone
+        self.temperature_unit = temperature_unit
+        self.windspeed_unit = windspeed_unit
+        self.wind_speed_unit = wind_speed_unit
+        self.precipitation_unit = precipitation_unit
+        self.length_unit = length_unit
+        self.timeformat = timeformat
+        self.temporal_resolution = temporal_resolution
+        self.bounding_box = bounding_box
+        self.past_days = past_days
+        self.past_hours = past_hours
+        self.past_minutely_15 = past_minutely_15
+        self.forecast_days = forecast_days
+        self.forecast_hours = forecast_hours
+        self.forecast_minutely_15 = forecast_minutely_15
+        self.initial_hours = initial_hours
+        self.initial_minutely_15 = initial_minutely_15
+        self.format = format
+        self.location_information = location_information ?? .section
+        self.models = models
+        self.cell_selection = cell_selection
+        self.apikey = apikey
+        self.tilt = tilt
+        self.azimuth = azimuth
+        self.disable_bias_correction = disable_bias_correction
+        self.ensemble = ensemble ?? false
+        self.domains = domains
+        self.start_date = start_date
+        self.end_date = end_date
+        self.run = run
+        self.start_hour = start_hour
+        self.end_hour = end_hour
+        self.start_minutely_15 = start_minutely_15
+        self.end_minutely_15 = end_minutely_15
+    }
+
+    @inline(__always)
+    private static func hexEscapeValue(_ utf8: String.UTF8View, at pctIdx: String.Index, end: String.Index) -> (byte: UInt8, after: String.Index)? {
+        let h1Idx = utf8.index(after: pctIdx)
+        guard h1Idx < end else { return nil }
+        let h2Idx = utf8.index(after: h1Idx)
+        guard h2Idx < end else { return nil }
+        let b1 = utf8[h1Idx]
+        let b2 = utf8[h2Idx]
+        let after = utf8.index(after: h2Idx)
+        if b1 == 0x32 { // '2'
+            if b2 == 0x43 || b2 == 0x63 { return (0x2C, after) } // %2C / %2c -> ','
+            if b2 == 0x46 || b2 == 0x66 { return (0x2F, after) } // %2F / %2f -> '/'
+        } else if b1 == 0x33 { // '3'
+            if b2 == 0x41 || b2 == 0x61 { return (0x3A, after) } // %3A / %3a -> ':'
+        }
+        return nil
+    }
+
+    @inline(__always)
+    private static func decodeQueryString(_ rawQuery: String, range: Range<String.Index>, allowComma: Bool, allowSlash: Bool, allowColon: Bool) -> String? {
+        let utf8 = rawQuery.utf8
+        var i = range.lowerBound
+        while i < range.upperBound {
+            if utf8[i] == 0x25 { // '%'
+                var bytes = [UInt8]()
+                bytes.reserveCapacity(utf8.distance(from: range.lowerBound, to: range.upperBound))
+                bytes.append(contentsOf: utf8[range.lowerBound..<i])
+                var j = i
+                while j < range.upperBound {
+                    let b = utf8[j]
+                    if b == 0x25 {
+                        guard let esc = hexEscapeValue(utf8, at: j, end: range.upperBound) else { return nil }
+                        if (esc.byte == 0x2C && !allowComma) || (esc.byte == 0x2F && !allowSlash) || (esc.byte == 0x3A && !allowColon) {
+                            return nil
+                        }
+                        bytes.append(esc.byte)
+                        j = esc.after
+                    } else {
+                        bytes.append(b)
+                        j = utf8.index(after: j)
+                    }
+                }
+                return String(decoding: bytes, as: UTF8.self)
+            }
+            i = utf8.index(after: i)
+        }
+        return String(rawQuery[range])
+    }
+
+    @inline(__always)
+    private static func parseFloatList(_ rawQuery: String, range: Range<String.Index>, into out: inout [Float]) -> Bool {
+        let utf8 = rawQuery.utf8
+        var commaCount = 0
+        var i = range.lowerBound
+        while i < range.upperBound {
+            let b = utf8[i]
+            if b == 0x2C { // ','
+                commaCount += 1
+            } else if b == 0x25 { // '%'
+                guard let esc = hexEscapeValue(utf8, at: i, end: range.upperBound), esc.byte == 0x2C else { return false }
+                commaCount += 1
+                i = esc.after
+                continue
+            }
+            i = utf8.index(after: i)
+        }
+        out.reserveCapacity(out.count + commaCount + 1)
+
+        var segStart = range.lowerBound
+        i = range.lowerBound
+        while i <= range.upperBound {
+            var isSep = false
+            var nextIdx = i
+            if i == range.upperBound {
+                isSep = true
+            } else {
+                let b = utf8[i]
+                if b == 0x2C {
+                    isSep = true
+                    nextIdx = utf8.index(after: i)
+                } else if b == 0x25 {
+                    guard let esc = hexEscapeValue(utf8, at: i, end: range.upperBound), esc.byte == 0x2C else { return false }
+                    isSep = true
+                    nextIdx = esc.after
+                }
+            }
+            if isSep {
+                if segStart != i {
+                    let len = utf8.distance(from: segStart, to: i)
+                    if len == 3 {
+                        let b0 = utf8[segStart]
+                        let i1 = utf8.index(after: segStart)
+                        let b1 = utf8[i1]
+                        let b2 = utf8[utf8.index(after: i1)]
+                        if b0 == 0x6E && b1 == 0x61 && b2 == 0x6E { // "nan"
+                            out.append(.nan)
+                            segStart = nextIdx
+                            if i == range.upperBound { break }
+                            i = nextIdx
+                            continue
+                        }
+                    }
+                    guard let v = Float(rawQuery[segStart..<i]) else { return false }
+                    out.append(v)
+                }
+                if i == range.upperBound { break }
+                segStart = nextIdx
+                i = nextIdx
+            } else {
+                i = utf8.index(after: i)
+            }
+        }
+        return true
+    }
+
+    @inline(__always)
+    private static func parseIntList(_ rawQuery: String, range: Range<String.Index>, into out: inout [Int]) -> Bool {
+        let utf8 = rawQuery.utf8
+        var commaCount = 0
+        var i = range.lowerBound
+        while i < range.upperBound {
+            let b = utf8[i]
+            if b == 0x2C {
+                commaCount += 1
+            } else if b == 0x25 {
+                guard let esc = hexEscapeValue(utf8, at: i, end: range.upperBound), esc.byte == 0x2C else { return false }
+                commaCount += 1
+                i = esc.after
+                continue
+            }
+            i = utf8.index(after: i)
+        }
+        out.reserveCapacity(out.count + commaCount + 1)
+
+        var segStart = range.lowerBound
+        i = range.lowerBound
+        while i <= range.upperBound {
+            var isSep = false
+            var nextIdx = i
+            if i == range.upperBound {
+                isSep = true
+            } else {
+                let b = utf8[i]
+                if b == 0x2C {
+                    isSep = true
+                    nextIdx = utf8.index(after: i)
+                } else if b == 0x25 {
+                    guard let esc = hexEscapeValue(utf8, at: i, end: range.upperBound), esc.byte == 0x2C else { return false }
+                    isSep = true
+                    nextIdx = esc.after
+                }
+            }
+            if isSep {
+                if segStart != i {
+                    guard let v = Int(rawQuery[segStart..<i]) else { return false }
+                    out.append(v)
+                }
+                if i == range.upperBound { break }
+                segStart = nextIdx
+                i = nextIdx
+            } else {
+                i = utf8.index(after: i)
+            }
+        }
+        return true
+    }
+
+    @inline(__always)
+    private static func parseTimezoneList(_ rawQuery: String, range: Range<String.Index>, into out: inout [TimeZoneOrAuto]) throws -> Bool {
+        let utf8 = rawQuery.utf8
+        var segStart = range.lowerBound
+        var i = range.lowerBound
+        while i <= range.upperBound {
+            var isSep = false
+            var nextIdx = i
+            if i == range.upperBound {
+                isSep = true
+            } else {
+                let b = utf8[i]
+                if b == 0x2C {
+                    isSep = true
+                    nextIdx = utf8.index(after: i)
+                } else if b == 0x25 {
+                    guard let esc = hexEscapeValue(utf8, at: i, end: range.upperBound) else { return false }
+                    if esc.byte == 0x2C {
+                        isSep = true
+                        nextIdx = esc.after
+                    } else if esc.byte == 0x2F {
+                        i = esc.after
+                        continue
+                    } else {
+                        return false
+                    }
+                }
+            }
+            if isSep {
+                if segStart != i {
+                    guard let tzStr = decodeQueryString(rawQuery, range: segStart..<i, allowComma: false, allowSlash: true, allowColon: false) else {
+                        return false
+                    }
+                    if tzStr == "auto" {
+                        out.append(.auto)
+                    } else {
+                        out.append(.timezone(try TimeZone.initWithFallback(tzStr)))
+                    }
+                }
+                if i == range.upperBound { break }
+                segStart = nextIdx
+                i = nextIdx
+            } else {
+                i = utf8.index(after: i)
+            }
+        }
+        return true
+    }
+
+    @inline(__always)
+    private static func parseIsoDateList(_ rawQuery: String, range: Range<String.Index>, into out: inout [IsoDate]) -> Bool {
+        guard let decoded = decodeQueryString(rawQuery, range: range, allowComma: true, allowSlash: false, allowColon: false) else {
+            return false
+        }
+        for field in decoded.split(separator: ",") {
+            guard let d = try? IsoDate(fromIsoString: String(field)) else { return false }
+            out.append(d)
+        }
+        return true
+    }
+
+    @inline(__always)
+    private static func parseIsoDateTimeList(_ rawQuery: String, range: Range<String.Index>, into out: inout [IsoDateTime]) -> Bool {
+        guard let decoded = decodeQueryString(rawQuery, range: range, allowComma: true, allowSlash: false, allowColon: true) else {
+            return false
+        }
+        for field in decoded.split(separator: ",") {
+            guard let dt = try? IsoDateTime(fromIsoString: String(field)) else { return false }
+            out.append(dt)
+        }
+        return true
+    }
+
+    @inline(__always)
+    private static func parseRawEnum<T: RawRepresentable>(_ type: T.Type, _ rawQuery: String, range: Range<String.Index>) -> T? where T.RawValue == String {
+        guard !rawQuery.utf8[range].contains(0x25) else { return nil }
+        return T(rawValue: String(rawQuery[range]))
+    }
+
+    @inline(__always)
+    private static func parsePlainInt(_ rawQuery: String, range: Range<String.Index>) -> Int? {
+        Int(rawQuery[range])
+    }
+
+    @inline(__always)
+    private static func parsePlainFloat(_ rawQuery: String, range: Range<String.Index>) -> Float? {
+        Float(rawQuery[range])
+    }
+
+    @inline(__always)
+    private static func parsePlainBool(_ rawQuery: String, range: Range<String.Index>) -> Bool? {
+        let s = rawQuery[range]
+        if s == "true" || s == "1" { return true }
+        if s == "false" || s == "0" { return false }
+        return nil
     }
 
     func readerOptions() throws -> GenericReaderOptions {
