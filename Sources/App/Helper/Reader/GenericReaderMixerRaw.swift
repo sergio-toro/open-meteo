@@ -163,11 +163,16 @@ where PrimaryReader.MixingVar: GenericVariable, SupplementalReader.MixingVar: Ge
             guard let supplemental, let s = resolved.supplemental else {
                 return primaryData
             }
-            if !primaryData.data.containsNaN() {
+            switch primaryData.data.nanStatus() {
+            case .none:
                 return primaryData
+            case .all:
+                let supplementalData = try await supplemental.get(variable: s, time: time)
+                return DataAndUnit(supplementalData.data, primaryData.unit)
+            case .some:
+                let supplementalData = try await supplemental.get(variable: s, time: time)
+                return primaryData.combinedKnownSomeNaN(withLowerPriority: supplementalData).data
             }
-            let supplementalData = try await supplemental.get(variable: s, time: time)
-            return primaryData.combined(withLowerPriority: supplementalData)
         }
         if let supplemental, let s = resolved.supplemental {
             return try await supplemental.get(variable: s, time: time)
@@ -207,13 +212,35 @@ struct GenericReaderMixerByVariableName<Variable: GenericVariable>: GenericReade
 
     func get(variable: Variable, time: TimerangeDtAndSettings) async throws -> DataAndUnit {
         var result: DataAndUnit?
+        var resultStatus: FloatNaNStatus = .some
         for reader in reader.reversed() {
             guard let value = try await reader.get(mixed: variable.rawValue, time: time) else {
                 continue
             }
-            result = result?.combined(withLowerPriority: value) ?? value
-            if result?.data.containsNaN() == false {
-                break
+            if let current = result {
+                if resultStatus == .all {
+                    let status = value.data.nanStatus()
+                    let next = DataAndUnit(value.data, current.unit)
+                    if status == .none {
+                        return next
+                    }
+                    result = next
+                    resultStatus = status
+                } else {
+                    let combined = current.combinedKnownSomeNaN(withLowerPriority: value)
+                    if !combined.hasNaN {
+                        return combined.data
+                    }
+                    result = combined.data
+                    resultStatus = .some
+                }
+            } else {
+                let status = value.data.nanStatus()
+                if status == .none {
+                    return value
+                }
+                result = value
+                resultStatus = status
             }
         }
         return result ?? DataAndUnit(Array(repeating: .nan, count: time.time.count), variable.unit)
@@ -260,15 +287,40 @@ extension GenericReaderMixerRaw {
     }
 
     func get(variable: Reader.MixingVar, time: TimerangeDtAndSettings) async throws -> DataAndUnit {
+        if reader.count == 1 {
+            return try await reader[0].get(variable: variable, time: time)
+        }
         // Last reader return highest resolution data. therefore reverse iteration
         // Integrate now lower resolution models
         var result: DataAndUnit?
+        var resultStatus: FloatNaNStatus = .some
         // default case, just place new data in 1:1
         for r in reader.reversed() {
             let d = try await r.get(variable: variable, time: time)
-            result = result?.combined(withLowerPriority: d) ?? d
-            if result?.data.containsNaN() == false {
-                break
+            if let current = result {
+                if resultStatus == .all {
+                    let status = d.data.nanStatus()
+                    let next = DataAndUnit(d.data, current.unit)
+                    if status == .none {
+                        return next
+                    }
+                    result = next
+                    resultStatus = status
+                } else {
+                    let combined = current.combinedKnownSomeNaN(withLowerPriority: d)
+                    if !combined.hasNaN {
+                        return combined.data
+                    }
+                    result = combined.data
+                    resultStatus = .some
+                }
+            } else {
+                let status = d.data.nanStatus()
+                if status == .none {
+                    return d
+                }
+                result = d
+                resultStatus = status
             }
         }
         guard let result else {
@@ -281,48 +333,128 @@ extension GenericReaderMixerRaw {
 extension VariableOrDerived: GenericVariableMixable where Raw: GenericVariableMixable, Derived: GenericVariableMixable {
 }
 
+fileprivate enum FloatNaNStatus {
+    case none
+    case some
+    case all
+}
+
 extension DataAndUnit {
     /// Combines this higher-priority result with lower-priority data where needed.
     func combined(withLowerPriority other: DataAndUnit) -> DataAndUnit {
-        var data = self.data
-        if [.wmoCode, .dimensionless].contains(unit) {
-            data.integrateIfNaN(other.data)
-        } else {
-            data.integrateIfNaNSmooth(other.data)
+        switch self.data.nanStatus() {
+        case .none:
+            return self
+        case .all:
+            return DataAndUnit(other.data, unit)
+        case .some:
+            return combinedKnownSomeNaN(withLowerPriority: other).data
         }
-        return DataAndUnit(data, unit)
+    }
+
+    fileprivate func combinedKnownSomeNaN(withLowerPriority other: DataAndUnit) -> (data: DataAndUnit, hasNaN: Bool) {
+        var data = self.data
+        let remainingNaN: Bool
+        if [.wmoCode, .dimensionless].contains(unit) {
+            remainingNaN = data.integrateIfNaNCheckingNaN(other.data)
+        } else {
+            remainingNaN = data.integrateIfNaNSmoothCheckingNaN(other.data)
+        }
+        return (DataAndUnit(data, unit), remainingNaN)
     }
 }
 
 extension Array where Element == Float {
-    // Integrate another array if the current array has NaN values and smooth over 3 timesteps
-    mutating func integrateIfNaNSmooth(_ other: [Float]) {
-        assert(self.count == other.count)
-        let width = 3
-        var stepsSinceNaN: Int = width
-        for x in other.indices.reversed() {
-            stepsSinceNaN += 1
-            if other[x].isNaN {
-                continue
+    @inline(__always)
+    fileprivate func nanStatus() -> FloatNaNStatus {
+        withUnsafeBufferPointer { buf in
+            let count = buf.count
+            guard count > 0 else { return .none }
+            let firstIsNaN = buf[0].isNaN
+            for i in 1..<count {
+                if buf[i].isNaN != firstIsNaN {
+                    return .some
+                }
             }
-            if self[x].isNaN {
-                stepsSinceNaN = 0
-                self[x] = other[x]
-                continue
-            }
-            if stepsSinceNaN > width {
-                continue
-            }
-            self[x] = (other[x] * (Float(width + 1 - stepsSinceNaN)) + self[x] * Float(stepsSinceNaN)) / Float(width+1)
+            return firstIsNaN ? .all : .none
         }
     }
-    mutating func integrateIfNaN(_ other: [Float]) {
-        assert(self.count == other.count)
-        for x in other.indices {
-            if other[x].isNaN || !self[x].isNaN {
-                continue
+
+    // Integrate another array if the current array has NaN values and smooth over 3 timesteps
+    mutating func integrateIfNaNSmooth(_ other: [Float]) {
+        _ = integrateIfNaNSmoothCheckingNaN(other)
+    }
+
+    /// Integrates `other` into NaN positions with 3-step smoothing and returns true if any NaN remains.
+    @discardableResult
+    mutating func integrateIfNaNSmoothCheckingNaN(_ other: [Float]) -> Bool {
+        let count = self.count
+        assert(count == other.count)
+        guard count > 0 else { return false }
+        let width = 3
+        let widthPlus1 = Float(width + 1)
+        return self.withUnsafeMutableBufferPointer { dst in
+            other.withUnsafeBufferPointer { src in
+                var stepsSinceNaN = width
+                var hasNaN = false
+                var x = count
+                while x > 0 {
+                    x &-= 1
+                    stepsSinceNaN = stepsSinceNaN < width ? stepsSinceNaN &+ 1 : width &+ 1
+                    let o = src[x]
+                    let s = dst[x]
+                    if o.isNaN {
+                        if s.isNaN {
+                            hasNaN = true
+                        }
+                        continue
+                    }
+                    if s.isNaN {
+                        stepsSinceNaN = 0
+                        dst[x] = o
+                        continue
+                    }
+                    if stepsSinceNaN > width {
+                        continue
+                    }
+                    let blended = (o * Float(width + 1 - stepsSinceNaN) + s * Float(stepsSinceNaN)) / widthPlus1
+                    dst[x] = blended
+                    if blended.isNaN {
+                        hasNaN = true
+                    }
+                }
+                return hasNaN
             }
-            self[x] = other[x]
+        }
+    }
+
+    mutating func integrateIfNaN(_ other: [Float]) {
+        _ = integrateIfNaNCheckingNaN(other)
+    }
+
+    /// Integrates `other` into NaN positions and returns true if any NaN remains.
+    @discardableResult
+    mutating func integrateIfNaNCheckingNaN(_ other: [Float]) -> Bool {
+        let count = self.count
+        assert(count == other.count)
+        guard count > 0 else { return false }
+        return self.withUnsafeMutableBufferPointer { dst in
+            other.withUnsafeBufferPointer { src in
+                var hasNaN = false
+                for x in 0..<count {
+                    let s = dst[x]
+                    if !s.isNaN {
+                        continue
+                    }
+                    let o = src[x]
+                    if o.isNaN {
+                        hasNaN = true
+                    } else {
+                        dst[x] = o
+                    }
+                }
+                return hasNaN
+            }
         }
     }
     mutating func integrateIfNaNDeltaCoded(_ other: [Float]) {
