@@ -56,6 +56,28 @@ extension DownloadEcmwfCommand {
             try await downloadEcmwfElevation(application: application, domain: domain, base: base, run: run, uploadQueues: uploadQueues, localGribPath: elevationPath)
         }
 
+        let skipEnsembleMean: Bool
+        if let env = Environment.get("ECP_SKIP_ENSEMBLE_MEAN") {
+            skipEnsembleMean = env != "0"
+        } else {
+            skipEnsembleMean = domain == .ifs025_ensemble && variables == [.cloud_cover_low]
+        }
+        let ensembleMeanDomain = skipEnsembleMean ? nil : domain.ensembleMeanDomain
+        let ensembleBoundingBox: BoundingBoxWGS84?
+        if let env = Environment.get("ECP_ENSEMBLE_BBOX")?.trimmingCharacters(in: .whitespacesAndNewlines), !env.isEmpty {
+            ensembleBoundingBox = env.caseInsensitiveCompare("global") == .orderedSame ? nil : try BoundingBoxWGS84(commaSeparated: env)
+        } else if domain == .ifs025_ensemble && variables == [.cloud_cover_low] {
+            ensembleBoundingBox = try BoundingBoxWGS84(commaSeparated: "25,-60,72,45")
+        } else {
+            ensembleBoundingBox = nil
+        }
+        if skipEnsembleMean {
+            logger.info("Skipping ensemble mean generation for \(domain.rawValue)")
+        }
+        if let ensembleBoundingBox {
+            logger.info("Cropping \(domain.rawValue) conversion to bounding box lat=\(ensembleBoundingBox.latitude.lowerBound)..<\(ensembleBoundingBox.latitude.upperBound), lon=\(ensembleBoundingBox.longitude.lowerBound)..<\(ensembleBoundingBox.longitude.upperBound)")
+        }
+
         let createNetcdf = signature.createNetcdf
         let generateTimeSeries = !signature.skipTimeseries
         let priorityVariables: [EcmwfVariable] = [
@@ -305,7 +327,7 @@ extension DownloadEcmwfCommand {
             logger.info("Before converting \(variable.rawValue): conversionWait=\(conversionWaitStart.timeElapsedPretty())")
             conversionJob = Task {
                 let conversionStart = DispatchTime.now()
-                try await GenericVariableHandle.convert(application: application, domain: domain, createNetcdf: createNetcdf, run: run, handles: completedHandles, concurrent: 1, spatialConcurrent: concurrent, writeUpdateJson: false, uploadQueues: uploadQueues, generateFullRun: domain.countEnsembleMember == 1, generateTimeSeries: generateTimeSeries, ensembleMeanDomain: domain.ensembleMeanDomain, precipitationProbability: true)
+                try await GenericVariableHandle.convert(application: application, domain: domain, createNetcdf: createNetcdf, run: run, handles: completedHandles, concurrent: 1, spatialConcurrent: concurrent, writeUpdateJson: false, uploadQueues: uploadQueues, generateFullRun: domain.countEnsembleMember == 1, generateTimeSeries: generateTimeSeries, ensembleMeanDomain: ensembleMeanDomain, precipitationProbability: true, convertBoundingBox: ensembleBoundingBox)
                 logger.info("Convert \(variable.rawValue): total=\(conversionStart.timeElapsedPretty())")
             }
         }
@@ -326,7 +348,7 @@ extension DownloadEcmwfCommand {
         let conversionWaitStart = DispatchTime.now()
         try await conversionJob?.value
         logger.info("Final conversionWait=\(conversionWaitStart.timeElapsedPretty())")
-        try await publishLocalGribRun(signature: signature, domain: domain, run: run, time: time, uploadQueues: uploadQueues)
+        try await publishLocalGribRun(signature: signature, domain: domain, run: run, time: time, uploadQueues: uploadQueues, skipEnsembleMean: skipEnsembleMean)
         await curl.printStatistics()
     }
 
@@ -342,10 +364,11 @@ extension DownloadEcmwfCommand {
             }
     }
 
-    private func publishLocalGribRun(signature: Signature, domain: EcmwfDomain, run: Timestamp, time: TimerangeDt, uploadQueues: [S3UploadQueue]) async throws {
+    private func publishLocalGribRun(signature: Signature, domain: EcmwfDomain, run: Timestamp, time: TimerangeDt, uploadQueues: [S3UploadQueue], skipEnsembleMean: Bool = false) async throws {
         // Publish the run only after all available variables have been converted.
         if !signature.skipTimeseries && signature.timeinterval == nil && domain.generateTimeSeries {
-            for outputDomain in [domain, domain.ensembleMeanDomain].compactMap({ $0 }) {
+            let outputDomains = skipEnsembleMean ? [domain] : [domain, domain.ensembleMeanDomain].compactMap({ $0 })
+            for outputDomain in outputDomains {
                 let data = try ModelUpdateMetaJson.update(domain: outputDomain, run: run, end: time.range.upperBound, now: .now())
                 for queue in uploadQueues {
                     await queue.upload(data: data, objectName: "data/\(outputDomain.domainRegistry.rawValue)/static/meta.json", contentType: "application/json", lastModified: .now())
