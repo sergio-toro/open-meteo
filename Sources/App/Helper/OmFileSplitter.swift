@@ -349,7 +349,7 @@ struct OmFileSplitter {
                 continue
             }
             if let decodedChunks, location.count == 1, nMembers <= 1 {
-                try await readChunkSegment(directory: directory, decodedChunks: decodedChunks, variable: series.file, time: time, timeChunk: timeChunk, location: location.lowerBound, level: level, timeOffsets: (offsets.file, offsets.array.add(delta)), into: &out, nTime: nTime)
+                try await readChunkSegment(series: series, directory: directory, decodedChunks: decodedChunks, timeChunk: timeChunk, location: location.lowerBound, level: level, timeOffsets: (offsets.file, offsets.array.add(delta)), into: &out, nTime: nTime)
                 continue
             }
             try await directory.withChunk(index: timeChunk, payloadType: OmFileType.self) { omFile in
@@ -361,24 +361,28 @@ struct OmFileSplitter {
 
     /// Read one location from a time chunk. Decode all cells of the same chunk in this grid row once and keep them in
     /// `decodedChunks`, so neighbouring locations of the same request copy their values instead of decoding again.
-    private func readChunkSegment(directory: OmFileSystemManager.SeriesDirectory, decodedChunks: DecodedChunkCache, variable: String, time: TimerangeDtAndSettings, timeChunk: Int, location: Int, level: Int, timeOffsets: (file: Range<Int>, array: Range<Int>), into out: inout [Float], nTime: Int) async throws {
+    private func readChunkSegment(series: DecodedChunkCache.ResolvedSeries, directory: OmFileSystemManager.SeriesDirectory, decodedChunks: DecodedChunkCache, timeChunk: Int, location: Int, level: Int, timeOffsets: (file: Range<Int>, array: Range<Int>), into out: inout [Float], nTime: Int) async throws {
         let x = location % nx
         let segmentStart = location - x % chunknLocations
         let segmentEnd = min(segmentStart + chunknLocations, location - x + nx)
         let nFileTime = timeOffsets.file.count
-        let key = DecodedChunkCache.Key(domain: domain, variable: variable, ensembleMember: time.ensembleMember, previousDay: time.previousDay, timeChunk: timeChunk, segmentStart: segmentStart, fileTime: timeOffsets.file)
-        var segment = decodedChunks.get(key)
+        let key = DecodedChunkCache.SegmentKey(seriesId: series.seriesId, timeChunk: timeChunk, segmentStart: segmentStart, fileTimeLower: timeOffsets.file.lowerBound, fileTimeUpper: timeOffsets.file.upperBound)
+        var segment = decodedChunks.getSegment(key)
         if segment == nil {
-            segment = try await directory.withChunk(index: timeChunk, payloadType: OmFileType.self) { omFile -> [Float] in
-                guard omFile.reader.getDimensionsCount() == 3 else {
-                    // Legacy files store levels in the location dimension. Read them directly.
-                    try await omFile.reader.read3D(into: &out, ny: ny, nx: nx, nTime: nTime, nMembers: nMembers, location: location ..< location + 1, level: level, timeOffsets: timeOffsets)
-                    return []
+            if directory.remote == nil, let cachedReader = series.chunkReaders[timeChunk] {
+                do {
+                    segment = try await readSegmentFromOmFile(cachedReader, segmentStart: segmentStart, segmentEnd: segmentEnd, location: location, level: level, timeOffsets: timeOffsets, into: &out, nTime: nTime, nFileTime: nFileTime, decodedChunks: decodedChunks, key: key)
+                } catch where error.isStaleFileRead {
+                    series.chunkReaders.removeValue(forKey: timeChunk)
                 }
-                var data = [Float](repeating: .nan, count: (segmentEnd - segmentStart) * nFileTime)
-                try await omFile.reader.read3D(into: &data, ny: ny, nx: nx, nTime: nFileTime, nMembers: nMembers, location: segmentStart ..< segmentEnd, level: level, timeOffsets: (timeOffsets.file, 0 ..< nFileTime))
-                decodedChunks.insert(key, data)
-                return data
+            }
+            if segment == nil {
+                segment = try await directory.withChunk(index: timeChunk, payloadType: OmFileType.self) { omFile -> [Float] in
+                    if directory.remote == nil {
+                        series.chunkReaders[timeChunk] = omFile
+                    }
+                    return try await readSegmentFromOmFile(omFile, segmentStart: segmentStart, segmentEnd: segmentEnd, location: location, level: level, timeOffsets: timeOffsets, into: &out, nTime: nTime, nFileTime: nFileTime, decodedChunks: decodedChunks, key: key)
+                }
             }
         }
         guard let segment, !segment.isEmpty else {
@@ -388,6 +392,18 @@ struct OmFileSplitter {
         for i in 0 ..< nFileTime {
             out[timeOffsets.array.lowerBound + i] = segment[source + i]
         }
+    }
+
+    private func readSegmentFromOmFile(_ omFile: OmFileLocalRemoteOmReader, segmentStart: Int, segmentEnd: Int, location: Int, level: Int, timeOffsets: (file: Range<Int>, array: Range<Int>), into out: inout [Float], nTime: Int, nFileTime: Int, decodedChunks: DecodedChunkCache, key: DecodedChunkCache.SegmentKey) async throws -> [Float] {
+        guard omFile.reader.getDimensionsCount() == 3 else {
+            // Legacy files store levels in the location dimension. Read them directly.
+            try await omFile.reader.read3D(into: &out, ny: ny, nx: nx, nTime: nTime, nMembers: nMembers, location: location ..< location + 1, level: level, timeOffsets: timeOffsets)
+            return []
+        }
+        var data = [Float](repeating: .nan, count: (segmentEnd - segmentStart) * nFileTime)
+        try await omFile.reader.read3D(into: &data, ny: ny, nx: nx, nTime: nFileTime, nMembers: nMembers, location: segmentStart ..< segmentEnd, level: level, timeOffsets: (timeOffsets.file, 0 ..< nFileTime))
+        decodedChunks.insertSegment(key, data)
+        return data
     }
 
     /**

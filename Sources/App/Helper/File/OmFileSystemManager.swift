@@ -1,3 +1,4 @@
+import Atomics
 import Foundation
 import OmFileFormat
 import Dispatch
@@ -32,14 +33,17 @@ final class OmFileSystemManager: Sendable {
     private let localSeriesCache = Mutex<[LocalSeriesKey: LocalSeriesEntry]>([:])
 
     /// Recently opened static files, including missing ones. Only used without a remote file system.
-    /// Every reader of every location opens the elevation file of its domain.
-    private let localStaticFileCache = Mutex<[StaticFileKey: StaticFileEntry]>([:])
+    /// Lock-free atomic slots indexed by `domain.caseIndex * 2 + typeIndex` eliminate mutex contention across concurrent requests.
+    private let localStaticFileSlots: [ManagedAtomic<StaticFileBox>]
 
     /// Recent answers of `storesSeries(domain:)`. Only used without a remote file system.
-    private let localDomainCache = Mutex<[DomainRegistry: LocalDomainEntry]>([:])
+    private let localDomainSlots: [ManagedAtomic<LocalDomainBox>]
 
-    /// How long a local series lookup is reused. Directories are only revalidated every 5 to 10 seconds anyway.
+    /// How long a local series lookup is reused. Matches `OmFileSystemLocal.revalidateBackgroundInterval` (5 s).
     private let localSeriesCacheNanoseconds: UInt64
+
+    /// How long a local static file lookup (`HSURF.om` / `soil_type.om`) is reused (60 s by default in production).
+    private let localStaticFileCacheNanoseconds: UInt64
 
     /// Upper bound of cached lookups. Expired entries are removed by the background task.
     static let localSeriesCacheMaxEntries = 10_000
@@ -59,13 +63,21 @@ final class OmFileSystemManager: Sendable {
         self.remoteFileSystem = OpenMeteo.remoteDataDirectory.map {
             OmFileSystemS3(server: S3ServerHealth(client: .sharedRemoteData, logger: .init(label: "RemoteData"), servers: $0))
         }
-        self.localSeriesCacheNanoseconds = 1_000_000_000
+        self.localSeriesCacheNanoseconds = 5_000_000_000
+        self.localStaticFileCacheNanoseconds = 60_000_000_000
+        let domainCount = DomainRegistry.allCases.count
+        self.localStaticFileSlots = (0..<(domainCount * 2)).map { _ in ManagedAtomic(StaticFileBox.empty) }
+        self.localDomainSlots = (0..<domainCount).map { _ in ManagedAtomic(LocalDomainBox.empty) }
     }
     
-    init(localFileSystem: OmFileSystemLocal.Directory, remoteFileSystem: OmFileSystemS3?, localSeriesCacheNanoseconds: UInt64 = 1_000_000_000) {
+    init(localFileSystem: OmFileSystemLocal.Directory, remoteFileSystem: OmFileSystemS3?, localSeriesCacheNanoseconds: UInt64 = 5_000_000_000, localStaticFileCacheNanoseconds: UInt64? = nil) {
         self.localFileSystem = localFileSystem
         self.remoteFileSystem = remoteFileSystem
         self.localSeriesCacheNanoseconds = localSeriesCacheNanoseconds
+        self.localStaticFileCacheNanoseconds = localStaticFileCacheNanoseconds ?? localSeriesCacheNanoseconds
+        let domainCount = DomainRegistry.allCases.count
+        self.localStaticFileSlots = (0..<(domainCount * 2)).map { _ in ManagedAtomic(StaticFileBox.empty) }
+        self.localDomainSlots = (0..<domainCount).map { _ in ManagedAtomic(LocalDomainBox.empty) }
     }
 
     func getDirectoryContents(path: String, localOnly: Bool) async throws -> (directories: Set<String>, files: [String: (lastModified: Timestamp, size: Int64)])? {
@@ -169,59 +181,68 @@ extension OmFileSystemManager {
         guard remoteFileSystem == nil else {
             return true
         }
+        let idx = domain.caseIndex
         let now = DispatchTime.now().uptimeNanoseconds
-        if let entry = localDomainCache.withLock({ $0[domain] }), now < entry.validUntil {
-            return entry.storesSeries
+        let cached = localDomainSlots[idx].load(ordering: .acquiring)
+        if now < cached.validUntil {
+            return cached.storesSeries
         }
         let directory = await localFileSystem.getDirectory(name: "data")?.getDirectory(name: domain.rawValue)
         let storesSeries = await directory?.hasDirectory(otherThan: "static") ?? false
-        localDomainCache.withLock {
-            $0[domain] = LocalDomainEntry(storesSeries: storesSeries, validUntil: now + localSeriesCacheNanoseconds)
-        }
+        localDomainSlots[idx].store(LocalDomainBox(storesSeries: storesSeries, validUntil: now + localSeriesCacheNanoseconds), ordering: .releasing)
         return storesSeries
     }
 
-    /// Reader of the elevation or soil type file of a domain. Reused for at most the lifetime of a local series lookup.
+    /// Reader of the elevation or soil type file of a domain. Reused for `localStaticFileCacheNanoseconds`.
     func getStaticFile(domain: DomainRegistry, type: ReaderStaticVariable) async -> (any OmFileReaderArrayProtocol<Float>)? {
         let file: OmFileType
+        let typeIdx: Int
         switch type {
         case .soilType:
             file = .staticFile(domain: domain, variable: "soil_type", chunk: nil)
+            typeIdx = 1
         case .elevation:
             file = .staticFile(domain: domain, variable: "HSURF", chunk: nil)
+            typeIdx = 0
         }
         guard remoteFileSystem == nil else {
             return try? await get(file: file)?.reader
         }
-        let key = StaticFileKey(domain: domain, type: type)
+        let idx = domain.caseIndex * 2 + typeIdx
         let now = DispatchTime.now().uptimeNanoseconds
-        if let entry = localStaticFileCache.withLock({ $0[key] }), now < entry.validUntil {
-            return entry.reader
+        let cached = localStaticFileSlots[idx].load(ordering: .acquiring)
+        if now < cached.validUntil {
+            return cached.reader
         }
         let reader = try? await get(file: file)?.reader
-        localStaticFileCache.withLock {
-            $0[key] = StaticFileEntry(reader: reader, validUntil: now + localSeriesCacheNanoseconds)
-        }
+        localStaticFileSlots[idx].store(StaticFileBox(reader: reader, validUntil: now + localStaticFileCacheNanoseconds), ordering: .releasing)
         return reader
     }
 
-    struct StaticFileKey: Hashable {
-        let domain: DomainRegistry
-        let type: ReaderStaticVariable
-    }
-
     /// An opened reader only reads its memory-mapped or cached file
-    struct StaticFileEntry: @unchecked Sendable {
+    final class StaticFileBox: AtomicReference, @unchecked Sendable {
+        static let empty = StaticFileBox(reader: nil, validUntil: 0)
         /// Nil if the file does not exist
         let reader: (any OmFileReaderArrayProtocol<Float>)?
         /// Uptime in nanoseconds
         let validUntil: UInt64
+
+        init(reader: (any OmFileReaderArrayProtocol<Float>)?, validUntil: UInt64) {
+            self.reader = reader
+            self.validUntil = validUntil
+        }
     }
 
-    struct LocalDomainEntry {
+    final class LocalDomainBox: AtomicReference, Sendable {
+        static let empty = LocalDomainBox(storesSeries: false, validUntil: 0)
         let storesSeries: Bool
         /// Uptime in nanoseconds
         let validUntil: UInt64
+
+        init(storesSeries: Bool, validUntil: UInt64) {
+            self.storesSeries = storesSeries
+            self.validUntil = validUntil
+        }
     }
 
     /// Drop expired local series lookups, so they do not keep replaced directories open.
@@ -230,9 +251,17 @@ extension OmFileSystemManager {
             guard !cache.isEmpty else { return }
             cache = cache.filter { now < $0.value.validUntil }
         }
-        localStaticFileCache.withLock { cache in
-            guard !cache.isEmpty else { return }
-            cache = cache.filter { now < $0.value.validUntil }
+        for slot in localStaticFileSlots {
+            let current = slot.load(ordering: .relaxed)
+            if current.validUntil != 0 && now >= current.validUntil {
+                slot.store(.empty, ordering: .releasing)
+            }
+        }
+        for slot in localDomainSlots {
+            let current = slot.load(ordering: .relaxed)
+            if current.validUntil != 0 && now >= current.validUntil {
+                slot.store(.empty, ordering: .releasing)
+            }
         }
     }
 
