@@ -14,22 +14,27 @@ extension ForecastapiResult {
             try await writer.submit(concurrencySlot: concurrencySlot, logger: logger) {
                 // TODO: Zero-copy for flatbuffer to NIO bytebuffer conversion. Probably writing an optimised flatbuffer encoder would be better.
                 // TODO: Estimate initial buffer size
-                let initialSize = Int32(4096) // Int32(((first?.estimatedFlatbufferSize ?? 4096)/4096+1)*4096)
+                let initialSize = Int32(results.count > 1 ? 65536 : 4096)
                 var fbb = FlatBufferBuilder(initialSize: initialSize)
                 var b = BufferAndAsyncWriter(writer: writer)
-                // if let first {
-                //    first.writeToFlatbuffer(&fbb)
-                //    b.buffer.writeBytes(fbb.buffer.unsafeRawBufferPointer)
-                //    fbb.clear()
-                // }
-                // first = nil
-                // try await b.flushIfRequired()
+                let precomputedMetas = FlatBuffersRequestMetas(variables, orderedColumns: Model.self == MultiDomainsReader.self)
+                var offsets = [Offset]()
+                var timestampScratch = [Int64]()
                 for (i, location) in results.enumerated() {
                     if prefetchLookAhead > 0, prefetchLookAhead < results.count - i {
                         try await prefetchLocation(at: i + prefetchLookAhead)
                     }
                     for model in location.results {
-                        try await model.writeToFlatbuffer(&fbb, variables: variables, timezone: location.timezone, fixedGenerationTime: fixedGenerationTime, locationId: location.locationId)
+                        try await model.writeToFlatbuffer(
+                            &fbb,
+                            variables: variables,
+                            precomputedMetas: precomputedMetas,
+                            offsets: &offsets,
+                            timestampScratch: &timestampScratch,
+                            timezone: location.timezone,
+                            fixedGenerationTime: fixedGenerationTime,
+                            locationId: location.locationId
+                        )
                         let buffer = fbb.buffer
                         buffer.withUnsafeBytes(body: { ptr in
                             b.buffer.writeBytes(UnsafeRawBufferPointer(start: ptr.baseAddress?.advanced(by: buffer.reader), count: Int(buffer.size)))
@@ -93,98 +98,224 @@ extension VariableOrDerived: FlatBuffersVariable where Raw: FlatBuffersVariable,
     }
 }
 
+/// Precomputed FlatBuffers metadata per requested section to avoid recomputing it for every location.
+fileprivate struct FlatBuffersRequestMetas {
+    let hourly: [FlatBufferVariableMeta]?
+    let minutely15: [FlatBufferVariableMeta]?
+    let daily: [FlatBufferVariableMeta]?
+    let monthly: [FlatBufferVariableMeta]?
+    let weekly: [FlatBufferVariableMeta]?
+    let current: [FlatBufferVariableMeta]?
+
+    init<Model: ModelFlatbufferSerialisable>(_ variables: ForecastapiResult<Model>.RequestVariables, orderedColumns: Bool) {
+        guard orderedColumns else {
+            self.hourly = nil
+            self.minutely15 = nil
+            self.daily = nil
+            self.monthly = nil
+            self.weekly = nil
+            self.current = nil
+            return
+        }
+        self.hourly = variables.hourlyVariables?.map { $0.getFlatBuffersMeta() }
+        self.minutely15 = variables.minutely15Variables?.map { $0.getFlatBuffersMeta() }
+        self.daily = variables.dailyVariables?.map { $0.getFlatBuffersMeta() }
+        self.monthly = variables.monthlyVariables?.map { $0.getFlatBuffersMeta() }
+        self.weekly = variables.weeklyVariables?.map { $0.getFlatBuffersMeta() }
+        self.current = variables.currentVariables?.map { $0.getFlatBuffersMeta() }
+    }
+}
+
 extension ApiArray {
-    func encodeFlatBuffers(_ fbb: inout FlatBufferBuilder) -> Offset {
+    func encodeFlatBuffers(_ fbb: inout FlatBufferBuilder, timestampScratch: inout [Int64]) -> Offset {
         switch self {
         case .float(let values):
             return fbb.createVector(values)
         case .timestamp(let values):
-            return fbb.createVector(values.map({ Int64($0.timeIntervalSince1970) }))
+            timestampScratch.removeAll(keepingCapacity: true)
+            timestampScratch.reserveCapacity(values.count)
+            for value in values {
+                timestampScratch.append(Int64(value.timeIntervalSince1970))
+            }
+            return fbb.createVector(timestampScratch)
         }
     }
 }
 
 extension ApiColumn where Variable: FlatBuffersVariable {
-    static func encodeFlatBuffers(_ columns: [Self], _ fbb: inout FlatBufferBuilder, memberOffset: Int) -> Offset {
-        fbb.createVector(ofOffsets: columns.flatMap { c -> [Offset] in
-            let meta = c.variable.getFlatBuffersMeta()
-            return c.variables.enumerated().map { member, v in
-                let data = v.encodeFlatBuffers(&fbb)
-                let VariableWithValues = openmeteo_sdk_VariableWithValues.startVariableWithValues(&fbb)
+    static func encodeFlatBuffers(
+        _ columns: [Self],
+        _ fbb: inout FlatBufferBuilder,
+        memberOffset: Int,
+        precomputedMetas: [FlatBufferVariableMeta]?,
+        offsets: inout [Offset],
+        timestampScratch: inout [Int64]
+    ) -> Offset {
+        offsets.removeAll(keepingCapacity: true)
+        offsets.reserveCapacity(columns.count)
+        let usePrecomputed = precomputedMetas.map { $0.count == columns.count } ?? false
+        for colIndex in columns.indices {
+            let c = columns[colIndex]
+            let meta = usePrecomputed ? precomputedMetas![colIndex] : c.variable.getFlatBuffersMeta()
+            let memberCount = c.variables.count
+            if memberCount == 1 {
+                let v = c.variables[0]
+                let data = v.encodeFlatBuffers(&fbb, timestampScratch: &timestampScratch)
+                let variableWithValues = openmeteo_sdk_VariableWithValues.startVariableWithValues(&fbb)
                 meta.encodeToFlatBuffers(&fbb)
                 openmeteo_sdk_VariableWithValues.add(unit: c.unit, &fbb)
-                if c.variables.count > 1 {
-                    openmeteo_sdk_VariableWithValues.add(ensembleMember: Int16(member + memberOffset), &fbb)
-                }
                 switch v {
                 case .float:
                     openmeteo_sdk_VariableWithValues.addVectorOf(values: data, &fbb)
                 case .timestamp:
                     openmeteo_sdk_VariableWithValues.addVectorOf(valuesInt64: data, &fbb)
                 }
-                return openmeteo_sdk_VariableWithValues.endVariableWithValues(&fbb, start: VariableWithValues)
+                offsets.append(openmeteo_sdk_VariableWithValues.endVariableWithValues(&fbb, start: variableWithValues))
+            } else {
+                for member in 0..<memberCount {
+                    let v = c.variables[member]
+                    let data = v.encodeFlatBuffers(&fbb, timestampScratch: &timestampScratch)
+                    let variableWithValues = openmeteo_sdk_VariableWithValues.startVariableWithValues(&fbb)
+                    meta.encodeToFlatBuffers(&fbb)
+                    openmeteo_sdk_VariableWithValues.add(unit: c.unit, &fbb)
+                    openmeteo_sdk_VariableWithValues.add(ensembleMember: Int16(member + memberOffset), &fbb)
+                    switch v {
+                    case .float:
+                        openmeteo_sdk_VariableWithValues.addVectorOf(values: data, &fbb)
+                    case .timestamp:
+                        openmeteo_sdk_VariableWithValues.addVectorOf(valuesInt64: data, &fbb)
+                    }
+                    offsets.append(openmeteo_sdk_VariableWithValues.endVariableWithValues(&fbb, start: variableWithValues))
+                }
             }
-        })
+        }
+        return fbb.createVector(ofOffsets: offsets)
     }
 }
 
 
 extension ApiSection where Variable: FlatBuffersVariable {
-    func encodeFlatBuffers(_ fbb: inout FlatBufferBuilder, memberOffset: Int) -> Offset {
-        let offsets = ApiColumn.encodeFlatBuffers(columns, &fbb, memberOffset: memberOffset)
+    func encodeFlatBuffers(
+        _ fbb: inout FlatBufferBuilder,
+        memberOffset: Int,
+        precomputedMetas: [FlatBufferVariableMeta]?,
+        offsets: inout [Offset],
+        timestampScratch: inout [Int64]
+    ) -> Offset {
+        let offsetsVector = ApiColumn.encodeFlatBuffers(columns, &fbb, memberOffset: memberOffset, precomputedMetas: precomputedMetas, offsets: &offsets, timestampScratch: &timestampScratch)
         return openmeteo_sdk_VariablesWithTime.createVariablesWithTime(
             &fbb,
             time: Int64(time.range.lowerBound.timeIntervalSince1970),
             timeEnd: Int64(time.range.upperBound.timeIntervalSince1970),
             interval: Int32(time.dtSeconds),
-            variablesVectorOffset: offsets
+            variablesVectorOffset: offsetsVector
         )
     }
-    
-    func encodeMonthlyFlatBuffers(_ fbb: inout FlatBufferBuilder, memberOffset: Int) -> Offset {
-        let offsets = ApiColumn.encodeFlatBuffers(columns, &fbb, memberOffset: memberOffset)
+
+    func encodeMonthlyFlatBuffers(
+        _ fbb: inout FlatBufferBuilder,
+        memberOffset: Int,
+        precomputedMetas: [FlatBufferVariableMeta]?,
+        offsets: inout [Offset],
+        timestampScratch: inout [Int64]
+    ) -> Offset {
+        let offsetsVector = ApiColumn.encodeFlatBuffers(columns, &fbb, memberOffset: memberOffset, precomputedMetas: precomputedMetas, offsets: &offsets, timestampScratch: &timestampScratch)
         let yearMonth = time.range.lowerBound.toYearMonth()
         return openmeteo_sdk_VariablesWithMonth.createVariablesWithMonth(
             &fbb,
             year: Int16(yearMonth.year),
             month: Int8(yearMonth.month),
             count: Int32(time.count),
-            variablesVectorOffset: offsets
+            variablesVectorOffset: offsetsVector
         )
     }
 }
 
 extension ApiSectionSingle where Variable: FlatBuffersVariable {
-    func encodeFlatBuffers(_ fbb: inout FlatBufferBuilder) -> Offset {
-        let offsets = fbb.createVector(ofOffsets: self.columns.map { c -> Offset in
-            let VariableWithValues = openmeteo_sdk_VariableWithValues.startVariableWithValues(&fbb)
-            c.variable.getFlatBuffersMeta().encodeToFlatBuffers(&fbb)
+    func encodeFlatBuffers(
+        _ fbb: inout FlatBufferBuilder,
+        precomputedMetas: [FlatBufferVariableMeta]?,
+        offsets: inout [Offset]
+    ) -> Offset {
+        offsets.removeAll(keepingCapacity: true)
+        offsets.reserveCapacity(columns.count)
+        let usePrecomputed = precomputedMetas.map { $0.count == columns.count } ?? false
+        for colIndex in columns.indices {
+            let c = columns[colIndex]
+            let meta = usePrecomputed ? precomputedMetas![colIndex] : c.variable.getFlatBuffersMeta()
+            let variableWithValues = openmeteo_sdk_VariableWithValues.startVariableWithValues(&fbb)
+            meta.encodeToFlatBuffers(&fbb)
             openmeteo_sdk_VariableWithValues.add(unit: c.unit, &fbb)
             openmeteo_sdk_VariableWithValues.add(value: c.value, &fbb)
-            return openmeteo_sdk_VariableWithValues.endVariableWithValues(&fbb, start: VariableWithValues)
-        })
+            offsets.append(openmeteo_sdk_VariableWithValues.endVariableWithValues(&fbb, start: variableWithValues))
+        }
+        let offsetsVector = fbb.createVector(ofOffsets: offsets)
         return openmeteo_sdk_VariablesWithTime.createVariablesWithTime(
             &fbb,
             time: Int64(time.timeIntervalSince1970),
             timeEnd: Int64(time.timeIntervalSince1970 + dtSeconds),
             interval: Int32(dtSeconds),
-            variablesVectorOffset: offsets
+            variablesVectorOffset: offsetsVector
         )
     }
 }
 
 extension ModelFlatbufferSerialisable {
-    func writeToFlatbuffer(_ fbb: inout FlatBufferBuilder, variables: ForecastapiResult<Self>.RequestVariables, timezone: TimezoneWithOffset, fixedGenerationTime: Double?, locationId: Int) async throws {        
-        let generationTimeStart = Date()
-        let hourly = await (try hourly(variables: variables.hourlyVariables)).map { $0.encodeFlatBuffers(&fbb, memberOffset: Self.memberOffset) } ?? Offset()
-        let minutely15 = await (try minutely15(variables: variables.minutely15Variables)).map { $0.encodeFlatBuffers(&fbb, memberOffset: Self.memberOffset) } ?? Offset()
-        let daily = await (try daily(variables: variables.dailyVariables)).map { $0.encodeFlatBuffers(&fbb, memberOffset: Self.memberOffset) } ?? Offset()
-        let monthly = await (try monthly(variables: variables.monthlyVariables)).map { $0.encodeMonthlyFlatBuffers(&fbb, memberOffset: Self.memberOffset) } ?? Offset()
-        let weekly = await (try weekly(variables: variables.weeklyVariables)).map { $0.encodeMonthlyFlatBuffers(&fbb, memberOffset: Self.memberOffset) } ?? Offset()
+    func writeToFlatbuffer(_ fbb: inout FlatBufferBuilder, variables: ForecastapiResult<Self>.RequestVariables, timezone: TimezoneWithOffset, fixedGenerationTime: Double?, locationId: Int) async throws {
+        var offsets = [Offset]()
+        var timestampScratch = [Int64]()
+        try await writeToFlatbuffer(&fbb, variables: variables, precomputedMetas: nil, offsets: &offsets, timestampScratch: &timestampScratch, timezone: timezone, fixedGenerationTime: fixedGenerationTime, locationId: locationId)
+    }
 
-        let current = await (try current(variables: variables.currentVariables)).map { $0.encodeFlatBuffers(&fbb) } ?? Offset()
+    fileprivate func writeToFlatbuffer(
+        _ fbb: inout FlatBufferBuilder,
+        variables: ForecastapiResult<Self>.RequestVariables,
+        precomputedMetas: FlatBuffersRequestMetas?,
+        offsets: inout [Offset],
+        timestampScratch: inout [Int64],
+        timezone: TimezoneWithOffset,
+        fixedGenerationTime: Double?,
+        locationId: Int
+    ) async throws {
+        let generationTimeStart = Date()
+        let hourly: Offset
+        if variables.hourlyVariables != nil, let section = try await self.hourly(variables: variables.hourlyVariables) {
+            hourly = section.encodeFlatBuffers(&fbb, memberOffset: Self.memberOffset, precomputedMetas: precomputedMetas?.hourly, offsets: &offsets, timestampScratch: &timestampScratch)
+        } else {
+            hourly = Offset()
+        }
+        let minutely15: Offset
+        if variables.minutely15Variables != nil, let section = try await self.minutely15(variables: variables.minutely15Variables) {
+            minutely15 = section.encodeFlatBuffers(&fbb, memberOffset: Self.memberOffset, precomputedMetas: precomputedMetas?.minutely15, offsets: &offsets, timestampScratch: &timestampScratch)
+        } else {
+            minutely15 = Offset()
+        }
+        let daily: Offset
+        if variables.dailyVariables != nil, let section = try await self.daily(variables: variables.dailyVariables) {
+            daily = section.encodeFlatBuffers(&fbb, memberOffset: Self.memberOffset, precomputedMetas: precomputedMetas?.daily, offsets: &offsets, timestampScratch: &timestampScratch)
+        } else {
+            daily = Offset()
+        }
+        let monthly: Offset
+        if variables.monthlyVariables != nil, let section = try await self.monthly(variables: variables.monthlyVariables) {
+            monthly = section.encodeMonthlyFlatBuffers(&fbb, memberOffset: Self.memberOffset, precomputedMetas: precomputedMetas?.monthly, offsets: &offsets, timestampScratch: &timestampScratch)
+        } else {
+            monthly = Offset()
+        }
+        let weekly: Offset
+        if variables.weeklyVariables != nil, let section = try await self.weekly(variables: variables.weeklyVariables) {
+            weekly = section.encodeMonthlyFlatBuffers(&fbb, memberOffset: Self.memberOffset, precomputedMetas: precomputedMetas?.weekly, offsets: &offsets, timestampScratch: &timestampScratch)
+        } else {
+            weekly = Offset()
+        }
+        let current: Offset
+        if variables.currentVariables != nil, let section = try await self.current(variables: variables.currentVariables) {
+            current = section.encodeFlatBuffers(&fbb, precomputedMetas: precomputedMetas?.current, offsets: &offsets)
+        } else {
+            current = Offset()
+        }
         let generationTimeMs = fixedGenerationTime ?? (Date().timeIntervalSince(generationTimeStart) * 1000)
-        
+
         let result = openmeteo_sdk_WeatherApiResponse.createWeatherApiResponse(
             &fbb,
             latitude: latitude,
