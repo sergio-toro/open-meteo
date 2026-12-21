@@ -109,6 +109,23 @@ enum ReaderStaticVariable {
     case elevation
 }
 
+/// Immutable pre-allocated all-NaN arrays for common forecast lengths.
+/// Returning a shared array avoids malloc/memset for missing variables and horizons;
+/// Swift copy-on-write keeps any caller that later mutates the array safe.
+enum SharedNaNArray {
+    static let maxCachedCount = 384
+    private static let table: [[Float]] = (0...maxCachedCount).map {
+        [Float](repeating: .nan, count: $0)
+    }
+
+    static func get(count: Int) -> [Float] {
+        if count >= 0 && count <= maxCachedCount {
+            return table[count]
+        }
+        return [Float](repeating: .nan, count: count)
+    }
+}
+
 /**
  Generic reader implementation that resolves a grid point and interpolates data.
  Corrects elevation
@@ -241,11 +258,11 @@ struct GenericReader<Domain: GenericDomain, Variable: GenericVariable>: GenericR
     /// Depends only on `(domain, position, modelLat, modelLon, run)` so it can be shared via `GridCellSeriesPool`.
     func readAndInterpolateGridCell(variable: Variable, time: TimerangeDtAndSettings) async throws -> DataAndUnit {
         guard variable.supportsTimeRange(time.time) else {
-            return DataAndUnit(Array(repeating: .nan, count: time.time.count), variable.unit)
+            return DataAndUnit(SharedNaNArray.get(count: time.time.count), variable.unit)
         }
         /// Interpolation, aggregation and scaling keep NaN. Skip them if there is no data at all
         var missing: DataAndUnit {
-            DataAndUnit([Float](repeating: .nan, count: time.time.count), variable.unit == .pascal ? .hectopascal : variable.unit)
+            DataAndUnit(SharedNaNArray.get(count: time.time.count), variable.unit == .pascal ? .hectopascal : variable.unit)
         }
         if time.dtSeconds == domain.dtSeconds {
             guard let data = try await readRaw(variable: variable, time: time) else {

@@ -101,8 +101,12 @@ struct GenericReaderMultiSameType<Variable: GenericVariableMixable>: GenericRead
         self.reader = reader
         self.prefetchAllReaders = prefetchAllReaders
         self.smoothTransitions = smoothTransitions
-        let withData = reader.reversed().filter { $0.hasStoredData }
-        self.readersWithStoredData = withData.count < reader.count && !withData.isEmpty ? withData : nil
+        if reader.count <= 1 {
+            self.readersWithStoredData = nil
+        } else {
+            let withData = reader.reversed().filter { $0.hasStoredData }
+            self.readersWithStoredData = withData.count < reader.count && !withData.isEmpty ? withData : nil
+        }
     }
 
     var modelLat: Float {
@@ -132,6 +136,9 @@ struct GenericReaderMultiSameType<Variable: GenericVariableMixable>: GenericRead
     }
 
     func prefetchData(variable: Variable, time: TimerangeDtAndSettings) async throws -> Bool {
+        if reader.count == 1 {
+            return try await reader[0].prefetchData(variable: variable, time: time)
+        }
         var prefetched = false
         for reader in reader.reversed() {
             let accepted = try await reader.prefetchData(variable: variable, time: time)
@@ -150,6 +157,9 @@ struct GenericReaderMultiSameType<Variable: GenericVariableMixable>: GenericRead
     }
 
     func get(variable: Variable, time: TimerangeDtAndSettings) async throws -> DataAndUnit? {
+        if reader.count == 1 {
+            return try await reader[0].get(variable: variable, time: time)
+        }
         // Domains without time series contribute nil or only missing values, which do not change the combined result.
         // Seamless models often list several of them. If no reader with data returns anything, read all of them:
         // the result then keeps the unit of the highest priority reader as before.
@@ -165,21 +175,65 @@ struct GenericReaderMultiSameType<Variable: GenericVariableMixable>: GenericRead
         // Last reader return highest resolution data. therefore reverse iteration
         // Integrate now lower resolution models
         var result: DataAndUnit?
+        var state: (hasNaN: Bool, allNaN: Bool) = (false, false)
         for r in readers {
             guard let d = try await r.get(variable: variable, time: time) else {
                 continue
             }
-            if !smoothTransitions, let preferred = result {
-                var data = preferred.data
-                data.integrateIfNaN(d.data)
-                result = DataAndUnit(data, preferred.unit)
+            let dState = Self.nanState(of: d.data)
+            if let preferred = result {
+                if dState.allNaN {
+                    continue
+                }
+                if state.allNaN {
+                    assert(preferred.data.count == d.data.count)
+                    // Integrating into an all-NaN array replaces every element with `d.data`, keeping `preferred.unit`.
+                    result = DataAndUnit(d.data, preferred.unit)
+                    state = dState
+                } else if !smoothTransitions {
+                    var data = preferred.data
+                    data.integrateIfNaN(d.data)
+                    result = DataAndUnit(data, preferred.unit)
+                    state = Self.nanState(of: data)
+                } else {
+                    let combined = preferred.combined(withLowerPriority: d)
+                    result = combined
+                    state = Self.nanState(of: combined.data)
+                }
             } else {
-                result = result?.combined(withLowerPriority: d) ?? d
+                result = d
+                state = dState
             }
-            if result?.data.containsNaN() == false {
+            if !state.hasNaN {
                 break
             }
         }
         return result
+    }
+
+    /// Single-pass check for whether an array contains any NaN and whether every element is NaN.
+    /// Exits early as soon as both NaN and non-NaN values have been seen.
+    private static func nanState(of data: [Float]) -> (hasNaN: Bool, allNaN: Bool) {
+        data.withUnsafeBufferPointer { buf in
+            guard let base = buf.baseAddress, buf.count > 0 else {
+                return (false, false)
+            }
+            var hasNaN = false
+            var allNaN = true
+            for i in 0..<buf.count {
+                if base[i].isNaN {
+                    hasNaN = true
+                    if !allNaN {
+                        return (true, false)
+                    }
+                } else {
+                    allNaN = false
+                    if hasNaN {
+                        return (true, false)
+                    }
+                }
+            }
+            return (hasNaN, allNaN)
+        }
     }
 }
