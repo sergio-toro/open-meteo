@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 import Vapor
 import FlatBuffers
 import OpenMeteoSdk
@@ -388,30 +389,234 @@ enum ForecastResultFormatWithOptions {
     case flatbuffers(fixedGenerationTime: Double? = nil)
 }
 
-/// Simplify flush commands
-struct BufferAndAsyncWriter{
+/// Bridges a single in-flight `BodyStreamWriter` write on a NIO event loop back to the async
+/// producer task without allocating a Swift `Task` or suspending when the write already completed
+/// before the next flush.
+@usableFromInline
+final class PendingStreamWrite: Sendable {
+    private enum State {
+        case idle
+        case inFlight
+        case waiting(UnsafeContinuation<Void, Error>)
+        case completed(Result<Void, Error>)
+        case cancelled
+    }
+
+    private struct Locked {
+        var state: State = .idle
+        var buffer: ByteBuffer?
+    }
+
+    private let locked = Mutex<Locked>(Locked())
+
+    @usableFromInline init() {}
+
+    @usableFromInline func begin(buffer: ByteBuffer) {
+        locked.withLock { locked in
+            locked.state = .inFlight
+            locked.buffer = buffer
+        }
+    }
+
+    @usableFromInline func takeBuffer() -> ByteBuffer? {
+        locked.withLock { locked in
+            locked.buffer.take()
+        }
+    }
+
+    @usableFromInline func complete(_ result: Result<Void, Error>) {
+        let continuation: UnsafeContinuation<Void, Error>? = locked.withLock { locked in
+            switch locked.state {
+            case .inFlight:
+                locked.state = .completed(result)
+                return nil
+            case .waiting(let continuation):
+                locked.state = .idle
+                return continuation
+            case .idle, .completed, .cancelled:
+                return nil
+            }
+        }
+        continuation?.resume(with: result)
+    }
+
+    @usableFromInline func wait() async throws {
+        // Fast path: write already finished on the event loop while we were producing the next chunk.
+        let completed: Result<Void, Error>? = locked.withLock { locked in
+            switch locked.state {
+            case .idle:
+                return .success(())
+            case .completed(let result):
+                locked.state = .idle
+                return result
+            case .cancelled:
+                return .failure(CancellationError())
+            case .inFlight, .waiting:
+                return nil
+            }
+        }
+        if let completed {
+            try completed.get()
+            return
+        }
+
+        // Slow path: write is still in flight; suspend until completion or cancellation.
+        try await withTaskCancellationHandler {
+            try await withUnsafeThrowingContinuation { (continuation: UnsafeContinuation<Void, Error>) in
+                let immediate: Result<Void, Error>? = locked.withLock { locked in
+                    switch locked.state {
+                    case .inFlight:
+                        if Task.isCancelled {
+                            locked.state = .cancelled
+                            return .failure(CancellationError())
+                        }
+                        locked.state = .waiting(continuation)
+                        return nil
+                    case .completed(let result):
+                        locked.state = .idle
+                        return result
+                    case .idle:
+                        return .success(())
+                    case .cancelled:
+                        return .failure(CancellationError())
+                    case .waiting:
+                        preconditionFailure("Concurrent wait on PendingStreamWrite")
+                    }
+                }
+                if let immediate {
+                    continuation.resume(with: immediate)
+                }
+            }
+        } onCancel: {
+            let continuation: UnsafeContinuation<Void, Error>? = locked.withLock { locked in
+                switch locked.state {
+                case .waiting(let continuation):
+                    locked.state = .cancelled
+                    return continuation
+                case .inFlight:
+                    locked.state = .cancelled
+                    return nil
+                case .idle, .completed, .cancelled:
+                    return nil
+                }
+            }
+            continuation?.resume(throwing: CancellationError())
+        }
+    }
+}
+
+/// Double-buffered streaming writer that pipelines sending the previous 64 KB chunk with generating the next one.
+struct BufferAndAsyncWriter {
     let writer: any AsyncBodyStreamWriter
+    @usableFromInline let syncWriter: (any BodyStreamWriter)?
     var buffer: ByteBuffer
+    @usableFromInline var spareBuffer: ByteBuffer?
+    @usableFromInline var pendingWrite: PendingStreamWrite?
+    @usableFromInline var hasPendingWrite = false
+    @usableFromInline var pendingTask: Task<Void, Error>?
 
     /// Number of buffered bytes after which `flushIfRequired` hands the buffer to the response stream.
-    /// Every flush suspends the generating task until the event loop accepted the chunk. With a few KB, multi-location
-    /// responses paid one round trip to the event loop per location. 64 KB keeps the buffer small enough for the
-    /// CPU cache while reducing the number of flushes by more than 10x.
+    /// Keeping one send in flight while filling a second buffer overlaps event-loop writes and compression
+    /// with data generation without pausing the generating task until the next 64 KB chunk is ready.
     @usableFromInline static let flushThreshold = 64 * 1024
 
     @inlinable init(writer: any AsyncBodyStreamWriter) {
         self.writer = writer
+        self.syncWriter = writer as? any BodyStreamWriter
         self.buffer = ByteBufferAllocator().buffer(capacity: 4 * 1024)
     }
 
-    /// Check if enough data has been written to the buffer and flush if required
-    @inlinable mutating func flushIfRequired() async throws {
-        if buffer.writerIndex > Self.flushThreshold {
-            try await flush()
+    /// Wait for any in-flight chunk write to complete and propagate errors.
+    @usableFromInline mutating func awaitPendingSend() async throws {
+        if hasPendingWrite, let pending = pendingWrite {
+            hasPendingWrite = false
+            do {
+                try await pending.wait()
+            } catch {
+                // Discard the token so any late event-loop completion cannot affect future writes.
+                pendingWrite = nil
+                throw error
+            }
+        }
+        if let task = pendingTask {
+            pendingTask = nil
+            try await withTaskCancellationHandler {
+                try await task.value
+            } onCancel: {
+                task.cancel()
+            }
         }
     }
 
+    /// Wait for any in-flight chunk write before reporting an upstream error on the stream,
+    /// so an in-flight write cannot interleave with or follow `.error(...)`.
+    @usableFromInline mutating func drainPendingIgnoringErrors() async {
+        if hasPendingWrite, let pending = pendingWrite {
+            hasPendingWrite = false
+            try? await pending.wait()
+            pendingWrite = nil
+        }
+        if let task = pendingTask {
+            pendingTask = nil
+            _ = try? await task.value
+        }
+    }
+
+    /// Check if enough data has been written to the buffer and start sending it without waiting if required.
+    @inlinable mutating func flushIfRequired() async throws {
+        if buffer.writerIndex > Self.flushThreshold {
+            try await flushPipelined()
+        }
+    }
+
+    @usableFromInline mutating func flushPipelined() async throws {
+        // Ensure the previous chunk finished sending before reusing its buffer or queuing another chunk.
+        try await awaitPendingSend()
+        try Task.checkCancellation()
+
+        // Swap into the spare buffer (allocated lazily on the first mid-stream flush) so the
+        // in-flight chunk is never mutated while being written.
+        let toSend = buffer
+        if var recycled = spareBuffer.take() {
+            recycled.clear()
+            buffer = recycled
+        } else {
+            buffer = ByteBufferAllocator().buffer(capacity: toSend.capacity)
+        }
+        spareBuffer = toSend
+
+        if let syncWriter {
+            let pending: PendingStreamWrite
+            if let existing = pendingWrite {
+                pending = existing
+            } else {
+                pending = PendingStreamWrite()
+                pendingWrite = pending
+            }
+            pending.begin(buffer: toSend)
+            hasPendingWrite = true
+            syncWriter.eventLoop.execute {
+                let promise = syncWriter.eventLoop.makePromise(of: Void.self)
+                if let buf = pending.takeBuffer() {
+                    syncWriter.write(.buffer(buf), promise: promise)
+                } else {
+                    promise.succeed()
+                }
+                promise.futureResult.whenComplete { result in
+                    pending.complete(result)
+                }
+            }
+        } else {
+            let writer = self.writer
+            pendingTask = Task {
+                try await writer.writeBuffer(toSend)
+            }
+        }
+    }
+
+    /// Wait for any in-flight write and flush all remaining buffered bytes.
     @inlinable mutating func flush() async throws {
+        try await awaitPendingSend()
         guard buffer.writerIndex > 0 else {
             return
         }
@@ -420,7 +625,9 @@ struct BufferAndAsyncWriter{
         buffer.moveWriterIndex(to: 0)
     }
 
+    /// Await any in-flight write before ending the response stream.
     @inlinable mutating func end() async throws {
+        try await awaitPendingSend()
         try await writer.write(.end)
     }
 }

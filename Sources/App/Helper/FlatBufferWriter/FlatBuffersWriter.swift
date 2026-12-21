@@ -11,12 +11,11 @@ extension ForecastapiResult {
         // First excution outside stream, to capture potential errors better
         // var first = try self.first?()
         let response = Response(body: .init(asyncStream: { writer in
-            try await writer.submit(concurrencySlot: concurrencySlot, logger: logger) {
+            try await writer.submit(concurrencySlot: concurrencySlot, logger: logger) { b in
                 // TODO: Zero-copy for flatbuffer to NIO bytebuffer conversion. Probably writing an optimised flatbuffer encoder would be better.
                 // TODO: Estimate initial buffer size
                 let initialSize = Int32(results.count > 1 ? 65536 : 4096)
                 var fbb = FlatBufferBuilder(initialSize: initialSize)
-                var b = BufferAndAsyncWriter(writer: writer)
                 let precomputedMetas = FlatBuffersRequestMetas(variables, orderedColumns: Model.self == MultiDomainsReader.self)
                 var offsets = [Offset]()
                 var timestampScratch = [Int64]()
@@ -44,8 +43,6 @@ extension ForecastapiResult {
                     }
                     location.releaseCache()
                 }
-                try await b.flush()
-                try await b.end()
             }
         }))
         response.headers.replaceOrAdd(name: .contentType, value: "application/octet-stream")

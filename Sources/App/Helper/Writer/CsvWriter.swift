@@ -6,9 +6,8 @@ extension ForecastapiResult {
     /// Streaming CSV format. Once 64 KB of text is accumulated, flush to next handler -> response compressor
     func toCsvResponse(concurrencySlot: Int?, withLocationHeader: Bool = true, prefetchLookAhead: Int = OpenMeteo.prefetchLookAhead, logger: Logger) throws -> Response {
         let response = Response(body: .init(asyncStream: { writer in
-            try await writer.submit(concurrencySlot: concurrencySlot, logger: logger) {
+            try await writer.submit(concurrencySlot: concurrencySlot, logger: logger) { b in
                 var prefetchDone = prefetchLookAhead <= 0
-                var b = BufferAndAsyncWriter(writer: writer)
                 let multiLocation = results.count > 1
                 /// Readers cache data across sections. Free a location only once its last section is written
                 var remainingSections = variables.sectionCount
@@ -108,8 +107,6 @@ extension ForecastapiResult {
                     }
                     prefetchDone = true
                 }
-                try await b.flush()
-                try await b.end()
             }
         }, count: -1))
 
