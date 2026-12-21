@@ -87,7 +87,10 @@ final class OmFileSystemManager: Sendable {
         let path = file.getRelativeFilePathWithData()
         assert(path.hasPrefix("/") == false)
         if let result = try await localFileSystem.withFile(at: path, fn: { file, directory in
-            try await fn(file.getPayload(ofType: Key.Payload.self, in: directory))
+            if let ready = file.getReadyPayload(ofType: Key.Payload.self) {
+                return try await fn(ready)
+            }
+            return try await fn(file.getPayload(ofType: Key.Payload.self, in: directory))
         }) {
             return result
         }
@@ -364,7 +367,23 @@ extension OmFileSystemLocal.Directory {
 
 extension OmFileSystemLocal.File {
     nonisolated func with<T: OmLocalPayload, R>(payloadType: T.Type, in directory: OmFileSystemLocal.Directory, fn: (T) async throws -> R) async throws -> R? {
-        try await withRetry(in: directory) { file in
+        if let ready = getReadyPayload(ofType: T.self) {
+            do {
+                return try await fn(ready)
+            } catch where error.isStaleFileRead {
+                do {
+                    guard let reopened = try await directory.reopenFile(stale: self) else {
+                        return nil
+                    }
+                    return try await fn(reopened.getPayload(ofType: T.self, in: directory))
+                } catch FileSystemCacheError.cannotOpenFile(_, let code, _) where code == ENOENT {
+                    return nil
+                }
+            } catch FileSystemCacheError.cannotOpenFile(_, let code, _) where code == ENOENT {
+                return nil
+            }
+        }
+        return try await withRetry(in: directory) { file in
             try await fn(file.getPayload(ofType: T.self, in: directory))
         }
     }

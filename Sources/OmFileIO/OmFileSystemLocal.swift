@@ -6,6 +6,7 @@ import Logging
 //import NIOFileSystem
 import OmFileFormat
 import OmTime
+import Synchronization
 
 #if os(Linux)
 import Glibc
@@ -113,6 +114,9 @@ public enum OmFileSystemLocal {
         
         /// Should be called every second from a life cycle handler
         public func updateRecursivelyIfRequired(now: Timestamp) async {
+            if self.fd == nil {
+                File.coarseNow.store(UInt32(clamping: Timestamp.now().timeIntervalSince1970), ordering: .relaxed)
+            }
             if self.fd != nil && lastAccessed.olderThan(seconds: OmFileSystemLocal.revalidateBackgroundEjectInterval, now: now) {
                 /// If not used for more than 10 minutes, release cached file handles and payloads
                 self.files = [:]
@@ -305,7 +309,8 @@ public enum OmFileSystemLocal {
             guard let handle = try fd?.openRelative(path: name, mode: .fileReadOnly) else {
                 return nil
             }
-            let reopened = File(name: name, inode: stale.inode, fd: handle)
+            let inode = (try? handle.fileStats()).map { UInt64($0.st_ino) } ?? stale.inode
+            let reopened = File(name: name, inode: inode, fd: handle)
             files[name] = reopened
             return reopened
         }
@@ -346,8 +351,17 @@ public enum OmFileSystemLocal {
         nonisolated public let name: String
         /// The open descriptor. A listed file holds none until it is first read
         public private(set) var fd: FileHandle?
-        let inode: UInt64 // Last directory-entry inode, used to invalidate the cache during scans
+        /// Last directory-entry inode (or fstat inode after reopen/publish), used to invalidate caches.
+        nonisolated public let inode: UInt64
         private(set) var metadata: Metadata?
+
+        /// Updated once per second by `Directory.updateRecursivelyIfRequired(now:)` to avoid clock calls on hot reads.
+        static let coarseNow = Atomic<UInt32>(0)
+
+        /// Non-actor fast path for already-initialized payloads. Kept in sync with `payload` `.ready` / `releaseIfIdle`.
+        private let readyPayload = Mutex<OmLocalPayload?>(nil)
+        /// Coarse last-read timestamp updated by `getReadyPayload` without hopping onto the actor.
+        private let lastReadSeconds = Atomic<UInt32>(0)
 
         public struct Metadata: Sendable {
             public let size: Int64
@@ -377,7 +391,29 @@ public enum OmFileSystemLocal {
             case ready(OmLocalPayload, lastRead: UInt32)
             case error(Error, lastRead: UInt32)
         }
-        private var nowSeconds: UInt32 { UInt32(clamping: Timestamp.now().timeIntervalSince1970) }
+        private var nowSeconds: UInt32 {
+            let coarse = Self.coarseNow.load(ordering: .relaxed)
+            if coarse != 0 {
+                return coarse
+            }
+            return UInt32(clamping: Timestamp.now().timeIntervalSince1970)
+        }
+
+        /// Return the initialized payload without switching onto the file actor.
+        /// Returns nil until the payload is initialized or after it has been released for idleness.
+        public nonisolated func getReadyPayload<T: OmLocalPayload>(ofType: T.Type) -> T? {
+            guard let raw = readyPayload.withLock({ $0 }) else {
+                return nil
+            }
+            guard let typed = raw as? T else {
+                fatalError("Payload was not of correct type \(T.self)")
+            }
+            let sec = Self.coarseNow.load(ordering: .relaxed)
+            if sec != 0, lastReadSeconds.load(ordering: .relaxed) != sec {
+                lastReadSeconds.store(sec, ordering: .relaxed)
+            }
+            return typed
+        }
         
         init(name: String, inode: UInt64, fd: FileHandle? = nil) {
             self.name = name
@@ -467,7 +503,11 @@ public enum OmFileSystemLocal {
             case .none where fd == nil: return
             case .none(let read), .ready(_, let read), .error(_, let read): lastRead = read
             }
-            guard Int(lastRead) <= now.timeIntervalSince1970 - OmFileSystemLocal.releaseIdleFileInterval else { return }
+            let fastRead = lastReadSeconds.load(ordering: .relaxed)
+            let effectiveLastRead = max(lastRead, fastRead)
+            guard Int(effectiveLastRead) <= now.timeIntervalSince1970 - OmFileSystemLocal.releaseIdleFileInterval else { return }
+            readyPayload.withLock { $0 = nil }
+            lastReadSeconds.store(0, ordering: .relaxed)
             payload = .none(lastRead: 0)
             if fd != nil {
                 OmFileSystemMetrics.fileLocalOpen.add(-1, ordering: .relaxed)
@@ -487,7 +527,10 @@ public enum OmFileSystemLocal {
                     guard case .initialising(let queued) = self.payload else {
                         fatalError("State was not .initialising()")
                     }
-                    self.payload = .ready(payload, lastRead: nowSeconds)
+                    let now = nowSeconds
+                    self.payload = .ready(payload, lastRead: now)
+                    self.readyPayload.withLock { $0 = payload }
+                    self.lastReadSeconds.store(now, ordering: .relaxed)
                     queued.forEach {
                         $0.resume(with: .success(payload))
                     }
@@ -519,7 +562,9 @@ public enum OmFileSystemLocal {
                 guard let payload = payload as? T else {
                     fatalError("Payload was not of correct type \(T.self)")
                 }
-                self.payload = .ready(payload, lastRead: nowSeconds)
+                let now = nowSeconds
+                self.payload = .ready(payload, lastRead: now)
+                self.lastReadSeconds.store(now, ordering: .relaxed)
                 return payload
             case .error(let error, _):
                 throw error
