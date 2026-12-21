@@ -76,4 +76,140 @@ import Testing
             }
         }
     }
+
+    @Test func variableUnionEqualityAndHashing() {
+        func hash<T: Hashable>(_ value: T) -> Int {
+            var hasher = Hasher()
+            value.hash(into: &hasher)
+            return hasher.finalize()
+        }
+
+        let p: VariableSchemaUnion<Gfs013SurfaceVariable, Gfs025Variable> = .primary(.temperature_2m)
+        let s1: VariableSchemaUnion<Gfs013SurfaceVariable, Gfs025Variable> = .supplemental(.surface(.temperature_80m))
+        let s2: VariableSchemaUnion<Gfs013SurfaceVariable, Gfs025Variable> = .supplemental(.pressure(.init(variable: .temperature, level: 850)))
+        let s3: VariableSchemaUnion<Gfs013SurfaceVariable, Gfs025Variable> = .supplemental(.pressure(.init(variable: .temperature, level: 500)))
+
+        #expect(p == .primary(.temperature_2m))
+        #expect(p != s1)
+        #expect(s1 != s2)
+        #expect(s2 != s3)
+        #expect(s2 == .supplemental(.pressure(.init(variable: .temperature, level: 850))))
+        #expect(hash(s2) == hash(VariableSchemaUnion<Gfs013SurfaceVariable, Gfs025Variable>.supplemental(.pressure(.init(variable: .temperature, level: 850)))))
+        #expect(Set([p, s1, s2, s3, s2]).count == 4)
+
+        let spreadT = VariableOrSpread(variable: Gfs013SurfaceVariable.temperature_2m, isSpread: true)
+        let plainT = VariableOrSpread(variable: Gfs013SurfaceVariable.temperature_2m, isSpread: false)
+        #expect(spreadT != plainT)
+        #expect(spreadT == VariableOrSpread(rawValue: "temperature_2m_spread"))
+        #expect(hash(spreadT) == hash(VariableOrSpread(variable: Gfs013SurfaceVariable.temperature_2m, isSpread: true)))
+    }
+
+    @Test func levelVariableFastByteParse() {
+        #expect(Gfs025PressureVariable(rawValue: "temperature_850hPa") == Gfs025PressureVariable(variable: .temperature, level: 850))
+        #expect(Gfs025PressureVariable(rawValue: "temperature_+850hPa") == Gfs025PressureVariable(variable: .temperature, level: 850))
+        #expect(Gfs025PressureVariable(rawValue: "temperature_850hPaextra") == Gfs025PressureVariable(variable: .temperature, level: 850))
+        #expect(Gfs025PressureVariable(rawValue: "temperature_850hPa_extra") == nil)
+        #expect(Gfs025PressureVariable(rawValue: "temperature_hPa") == nil)
+        #expect(Gfs025PressureVariable(rawValue: "temperature_85a0hPa") == nil)
+        #expect(Gfs025PressureVariable(rawValue: "temperature_99999999999999999999999hPa") == nil)
+        #expect(Gfs025PressureVariable(rawValue: "temperature850hPa") == nil)
+        #expect(Gfs025PressureVariable(rawValue: "temperature_850m") == nil)
+        #expect(UkmoHeightVariable(rawValue: "wind_speed_100m") == UkmoHeightVariable(variable: .wind_speed, level: 100))
+    }
+
+    @Test func integrateIfNaNCheckingNaNAndSmooth() {
+        var empty: [Float] = []
+        let emptySmoothHasNaN = empty.integrateIfNaNSmoothCheckingNaN([])
+        let emptyHasNaN = empty.integrateIfNaNCheckingNaN([])
+        #expect(!emptySmoothHasNaN)
+        #expect(!emptyHasNaN)
+
+        var smooth: [Float] = [10, 10, 10, 10, .nan, .nan]
+        let lower: [Float] = [2, 2, 2, 2, 2, 2]
+        let smoothHasNaN = smooth.integrateIfNaNSmoothCheckingNaN(lower)
+        #expect(!smoothHasNaN)
+        #expect(smooth == [10, 8, 6, 4, 2, 2])
+
+        var stillNaN: [Float] = [1, .nan, .nan]
+        let stillHasNaN = stillNaN.integrateIfNaNSmoothCheckingNaN([1, .nan, 3])
+        #expect(stillHasNaN)
+        #expect(stillNaN[0] == 1)
+        #expect(stillNaN[1].isNaN)
+        #expect(stillNaN[2] == 3)
+
+        var discrete: [Float] = [1, .nan, .nan]
+        let discreteHasNaN = discrete.integrateIfNaNCheckingNaN([9, .nan, 3])
+        #expect(discreteHasNaN)
+        #expect(discrete[0] == 1)
+        #expect(discrete[1].isNaN)
+        #expect(discrete[2] == 3)
+
+        var filled: [Float] = [.nan, .nan]
+        let filledHasNaN = filled.integrateIfNaNCheckingNaN([4, 5])
+        #expect(!filledHasNaN)
+        #expect(filled == [4, 5])
+    }
+
+    @Test func supplementalReaderMixerRoutingAndSameType() async throws {
+        final class StubReader<V: GenericVariable>: GenericReaderProtocol, @unchecked Sendable {
+            typealias MixingVar = V
+            var values: [V: DataAndUnit]
+            var getCalls: [V] = []
+            var prefetchCalls: [V] = []
+            init(values: [V: DataAndUnit]) { self.values = values }
+            var modelLat: Float { 42 }
+            var modelLon: Float { 2 }
+            var modelElevation: ElevationOrSea { .sea }
+            var targetElevation: Float { 100 }
+            var modelDtSeconds: Int { 3600 }
+            func getStatic(type: ReaderStaticVariable) async throws -> Float? { nil }
+            func releaseCache() {}
+            func prefetchData(variable: V, time: TimerangeDtAndSettings) async throws {
+                prefetchCalls.append(variable)
+            }
+            func get(variable: V, time: TimerangeDtAndSettings) async throws -> DataAndUnit {
+                getCalls.append(variable)
+                return values[variable] ?? DataAndUnit(Array(repeating: .nan, count: time.time.count), variable.unit)
+            }
+        }
+
+        let time = TimerangeDt(start: Timestamp(2026, 12, 16), nTime: 3, dtSeconds: 3600).toSettings()
+
+        // Cross-schema mixer (Gfs013 + Gfs025)
+        let primary = StubReader<Gfs013SurfaceVariable>(values: [
+            .temperature_2m: DataAndUnit([10, 11, 12], .celsius)
+        ])
+        let supplemental = StubReader<Gfs025Variable>(values: [
+            .pressure(.init(variable: .temperature, level: 850)): DataAndUnit([1, 2, 3], .celsius)
+        ])
+        let mixer = SupplementalReaderMixer(primary: primary, supplemental: supplemental)
+        let t2m = try await mixer.get(variable: .primary(.temperature_2m), time: time)
+        #expect(t2m.data == [10, 11, 12])
+        #expect(supplemental.getCalls.isEmpty)
+        let t850 = try await mixer.get(variable: .supplemental(.pressure(.init(variable: .temperature, level: 850))), time: time)
+        #expect(t850.data == [1, 2, 3])
+        #expect(primary.getCalls == [.temperature_2m])
+
+        // Same-type mixer (all-NaN, some-NaN, no-NaN)
+        let p2 = StubReader<Gfs013SurfaceVariable>(values: [
+            .temperature_2m: DataAndUnit([10, 11, 12], .celsius),
+            .cloud_cover: DataAndUnit([.nan, .nan, .nan], .percentage),
+            .precipitation: DataAndUnit([1, .nan, .nan], .millimetre)
+        ])
+        let s2 = StubReader<Gfs013SurfaceVariable>(values: [
+            .temperature_2m: DataAndUnit([99, 99, 99], .celsius),
+            .cloud_cover: DataAndUnit([50, 60, 70], .percentage),
+            .precipitation: DataAndUnit([5, 6, 7], .millimetre)
+        ])
+        let sameMixer = SupplementalReaderMixer(primary: p2, supplemental: s2)
+        #expect(try await sameMixer.get(variable: .primary(.temperature_2m), time: time).data == [10, 11, 12])
+        #expect(s2.getCalls.isEmpty)
+        #expect(try await sameMixer.get(variable: .primary(.cloud_cover), time: time).data == [50, 60, 70])
+        let mixedPrecip = try await sameMixer.get(variable: .primary(.precipitation), time: time)
+        let expectedPrecip = DataAndUnit([1, .nan, .nan], .millimetre).combined(withLowerPriority: DataAndUnit([5, 6, 7], .millimetre))
+        #expect(mixedPrecip.data == expectedPrecip.data)
+        try await sameMixer.prefetchData(variable: .primary(.cloud_cover), time: time)
+        #expect(p2.prefetchCalls == [.cloud_cover])
+        #expect(s2.prefetchCalls == [.cloud_cover])
+    }
 }
