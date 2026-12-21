@@ -4,14 +4,18 @@ import PackageDescription
 import Foundation
 
 #if arch(x86_64)
-// Docker and Ubuntu release system uses `march=skylake`
-let mArch = ProcessInfo.processInfo.environment["MARCH_SKYLAKE"] == "TRUE" ? ["-march=skylake"] : ["-march=native"]
+let useHaswell = ProcessInfo.processInfo.environment["MARCH_HASWELL"] == "TRUE"
+let useSkylake = ProcessInfo.processInfo.environment["MARCH_SKYLAKE"] == "TRUE"
+// Docker and Ubuntu release system uses `march=skylake`; VPS is Intel Haswell (no TSX)
+let mArch = useHaswell ? ["-march=haswell"] : (useSkylake ? ["-march=skylake"] : ["-march=native"])
+let swiftArchFlags = (useHaswell || useSkylake) ? ["-Xfrontend", "-target-cpu", "-Xfrontend", "haswell"] : []
 #else
 let mArch: [String] = []
+let swiftArchFlags: [String] = []
 #endif
 
 let swiftFlags: [PackageDescription.SwiftSetting] = [
-    .unsafeFlags(["-cross-module-optimization", "-Ounchecked"],
+    .unsafeFlags(["-cross-module-optimization", "-Ounchecked"] + swiftArchFlags,
     .when(configuration: .release))
 ]
 
