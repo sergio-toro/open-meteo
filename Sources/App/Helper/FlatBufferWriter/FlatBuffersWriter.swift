@@ -73,14 +73,30 @@ struct FlatBufferVariableMeta {
     }
 
     fileprivate func encodeToFlatBuffers(_ fbb: inout FlatBufferBuilder) {
-        openmeteo_sdk_VariableWithValues.add(variable: variable, &fbb)
-        openmeteo_sdk_VariableWithValues.add(aggregation: aggregation, &fbb)
-        openmeteo_sdk_VariableWithValues.add(altitude: altitude, &fbb)
-        openmeteo_sdk_VariableWithValues.add(pressureLevel: pressureLevel, &fbb)
-        openmeteo_sdk_VariableWithValues.add(depth: depth, &fbb)
-        openmeteo_sdk_VariableWithValues.add(depthTo: depthTo, &fbb)
-        openmeteo_sdk_VariableWithValues.add(previousDay: previousDay, &fbb)
-        openmeteo_sdk_VariableWithValues.add(probability: probability, &fbb)
+        if variable.rawValue != 0 {
+            openmeteo_sdk_VariableWithValues.add(variable: variable, &fbb)
+        }
+        if aggregation.rawValue != 0 {
+            openmeteo_sdk_VariableWithValues.add(aggregation: aggregation, &fbb)
+        }
+        if altitude != 0 {
+            openmeteo_sdk_VariableWithValues.add(altitude: altitude, &fbb)
+        }
+        if pressureLevel != 0 {
+            openmeteo_sdk_VariableWithValues.add(pressureLevel: pressureLevel, &fbb)
+        }
+        if depth != 0 {
+            openmeteo_sdk_VariableWithValues.add(depth: depth, &fbb)
+        }
+        if depthTo != 0 {
+            openmeteo_sdk_VariableWithValues.add(depthTo: depthTo, &fbb)
+        }
+        if previousDay != 0 {
+            openmeteo_sdk_VariableWithValues.add(previousDay: previousDay, &fbb)
+        }
+        if probability.rawValue != 0 {
+            openmeteo_sdk_VariableWithValues.add(probability: probability, &fbb)
+        }
     }
 }
 
