@@ -440,12 +440,15 @@ extension ChmiSurfaceVariable: SpecialisedReaderVariable {}
 extension DmiSurfaceVariable: SpecialisedReaderVariable {}
 extension EcmwfEcdpsIfsVariable: SpecialisedReaderVariable {}
 extension EcmwfIfsVariable: SpecialisedReaderVariable {}
+extension Gfs013SurfaceVariable: SpecialisedReaderVariable {}
+extension Gfs025SurfaceVariable: SpecialisedReaderVariable {}
 extension IconModelLevelVariable: SpecialisedReaderVariable {}
 extension IconSurfaceVariable: SpecialisedReaderVariable {}
 extension ItaliaMeteoArpaeSurfaceVariable: SpecialisedReaderVariable {}
 extension KnmiSurfaceVariable: SpecialisedReaderVariable {}
 extension MeteoFranceSurfaceVariable: SpecialisedReaderVariable {}
 extension MeteoSwissSurfaceVariable: SpecialisedReaderVariable {}
+extension MetNoVariable: SpecialisedReaderVariable {}
 
 /// Type-erased hourly reader that forwards through closures created where the reader type is concrete.
 ///
@@ -1178,6 +1181,7 @@ enum MultiDomains: String, RawRepresentableString, CaseIterable, Sendable {
         let primary: (PrimaryDomain, PrimaryVariable.Type)
         let supplemental: (SupplementalDomain, SupplementalVariable.Type)
 
+        @inline(__always)
         func makeReader(selection: RawReaderSelection, elevation: Float, options: GenericReaderOptions) async throws -> RawReaderResult? {
             guard let primaryRawReader: GenericReader<PrimaryDomain, PrimaryVariable> = try await selection.makeReader(
                 domain: primary.0,
@@ -1197,10 +1201,7 @@ enum MultiDomains: String, RawRepresentableString, CaseIterable, Sendable {
             } catch ForecastApiError.modelRunUnavailable {
                 supplementalReader = nil
             }
-            let rawReaders: [any GenericReaderProtocol] = [supplementalReader].compactMap { $0 } + [primaryReader]
-            let mixer = GenericReaderMixerByVariableName<VariableSchemaUnion<PrimaryVariable, SupplementalVariable>>(
-                reader: rawReaders
-            )
+            let mixer = SupplementalReaderMixer(primary: primaryReader, supplemental: supplementalReader)
             let reader = VariableHourlyDeriver(
                 reader: mixer,
                 options: options,
