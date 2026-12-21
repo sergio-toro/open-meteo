@@ -396,8 +396,7 @@ struct SyncCommand: AsyncCommand {
         let remoteDirectories = try await S3List.s3list(server: modelServer.uploadServer, client: client, logger: logger, prefix: modelPrefix, apikey: apikey, deadLineHours: 0.1).directories
         
         /// Filter variables to download
-        var toDownload = [S3List.ListV2File]()
-        for remoteDirectory in remoteDirectories {
+        let directoryFiles = try await remoteDirectories.mapConcurrent(nConcurrent: concurrent) { remoteDirectory -> [S3List.ListV2File] in
             try Task.checkCancellation()
             guard let variablePos = remoteDirectory.dropLast().lastIndex(of: "/") else {
                 fatalError("could not get variable from string")
@@ -413,16 +412,16 @@ struct SyncCommand: AsyncCommand {
                     (downloadAllPreviousDay && isPreviousDay) ||
                     variables.contains(String(variable))
             guard wholeDirectory || variables.contains(where: { $0.hasPrefix(variable + "/") }) else {
-                continue
+                return []
             }
             let server = try await endpoint.getServerFor(hash: remoteDirectory.fnv1aHash64)
             let remote = try await S3List.s3list(server: server.uploadServer, client: client, logger: logger, prefix: remoteDirectory, apikey: apikey, deadLineHours: 0.1)
             let files = wholeDirectory ? remote.files : remote.files.filter { file in
                 variables.contains(String(file.name.dropFirst(modelPrefix.count)))
             }
-            let filtered = files.includeFiles(timeRange: timeRange, domain: model).includeFiles(compareLocalDirectory: OpenMeteo.dataDirectory, modificationTimeOnly: keep != nil)
-            toDownload.append(contentsOf: filtered)
+            return files.includeFiles(timeRange: timeRange, domain: model).includeFiles(compareLocalDirectory: OpenMeteo.dataDirectory, modificationTimeOnly: keep != nil)
         }
+        let toDownload = directoryFiles.flatMap { $0 }
 
         for path in variablesSig where path.hasPrefix("static/") {
             if !toDownload.contains(where: { $0.name == modelPrefix + path }),
@@ -441,6 +440,7 @@ struct SyncCommand: AsyncCommand {
         let progress = TransferAmountTracker(logger: logger, totalSize: totalBytes, name: "\(model.rawValue) \(toDownload.count) files")
         var wholeFiles = [SyncFileDownload]()
         var metadataFiles = [(url: String, path: String)]()
+        var bboxFiles = [(url: String, directory: String, objectName: String, download: S3List.ListV2File, localFile: String)]()
         for download in toDownload {
             try Task.checkCancellation()
             let nameStart = download.name.lastIndex(of: "/").map { download.name.index(after: $0) } ?? download.name.startIndex
@@ -457,18 +457,32 @@ struct SyncCommand: AsyncCommand {
                 metadataFiles.append((url, localFile))
             } else {
                 // Static files are copied whole and skip the remote metadata reads.
-                if let keep, download.name.hasSuffix(".om"), !download.name.contains("/static/") {
+                if keep != nil, download.name.hasSuffix(".om"), !download.name.contains("/static/") {
                     // The server reads the API key from the URL query.
                     let objectName = String(download.name[nameStart...]).appendingApiKey(apikey)
-                    if try await downloadBoundingBox(keep: keep, url: url, endpoint: endpoint, directory: directory, objectName: objectName, download: download, localFile: localFile, logger: logger) != nil {
-                        await progress.add(download.fileSize)
-                        continue
-                    }
+                    bboxFiles.append((url: url, directory: directory, objectName: objectName, download: download, localFile: localFile))
+                    continue
                 }
                 wholeFiles.append(SyncFileDownload(url: url, path: localFile,
                                                    size: download.fileSize, eTag: download.eTag,
                                                    lastModified: download.modificationTime.lastModifiedHttpDateFormat))
             }
+        }
+        if let keep, !bboxFiles.isEmpty {
+            let bboxConcurrency = min(concurrent, 4)
+            let perFileReads = bboxConcurrency == 1 ? maxConcurrentReads : max(2, maxConcurrentReads / bboxConcurrency)
+            let bboxKeep = SyncBoundingBox(selectedCells: keep.selectedCells, nx: keep.nx, maxMergeGapBytes: keep.maxMergeGapBytes, maxConcurrentReads: perFileReads)
+            let fallbackDownloads = try await bboxFiles.mapConcurrent(nConcurrent: bboxConcurrency) { item -> SyncFileDownload? in
+                try Task.checkCancellation()
+                if try await Self.downloadBoundingBox(keep: bboxKeep, url: item.url, endpoint: endpoint, directory: item.directory, objectName: item.objectName, download: item.download, localFile: item.localFile, logger: logger) != nil {
+                    await progress.add(item.download.fileSize)
+                    return nil
+                }
+                return SyncFileDownload(url: item.url, path: item.localFile,
+                                        size: item.download.fileSize, eTag: item.download.eTag,
+                                        lastModified: item.download.modificationTime.lastModifiedHttpDateFormat)
+            }
+            wholeFiles.append(contentsOf: fallbackDownloads.compactMap { $0 })
         }
         try await downloadFiles(client: client, files: wholeFiles, nConcurrent: concurrent, logger: logger, progress: progress)
         // Publish model availability only after the data files have finished downloading.
@@ -485,7 +499,7 @@ struct SyncCommand: AsyncCommand {
     }
 
     /// Returns nil for unsupported files so the caller can download them whole.
-    private func downloadBoundingBox(keep: SyncBoundingBox, url: String, endpoint: S3ServerHealth, directory: String, objectName: String, download: S3List.ListV2File, localFile: String, logger: Logger) async throws -> Int? {
+    private static func downloadBoundingBox(keep: SyncBoundingBox, url: String, endpoint: S3ServerHealth, directory: String, objectName: String, download: S3List.ListV2File, localFile: String, logger: Logger) async throws -> Int? {
         var attempts = 0
         var loggedTimeout = false
         while true {
