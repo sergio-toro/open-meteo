@@ -103,10 +103,12 @@ extension HeightVariableRespresentable {
 /// `rawValue` and therefore build a new string on every dictionary lookup. `rawValue` is a function of `variable` and `level`
 /// only, so comparing those gives the same result.
 extension PressureVariableRespresentable where Self: Hashable, Variable: Hashable {
+    @inlinable
     static func == (lhs: Self, rhs: Self) -> Bool {
         return lhs.level == rhs.level && lhs.variable == rhs.variable
     }
 
+    @inlinable
     func hash(into hasher: inout Hasher) {
         hasher.combine(variable)
         hasher.combine(level)
@@ -114,10 +116,12 @@ extension PressureVariableRespresentable where Self: Hashable, Variable: Hashabl
 }
 
 extension HeightVariableRespresentable where Self: Hashable, Variable: Hashable {
+    @inlinable
     static func == (lhs: Self, rhs: Self) -> Bool {
         return lhs.level == rhs.level && lhs.variable == rhs.variable
     }
 
+    @inlinable
     func hash(into hasher: inout Hasher) {
         hasher.combine(variable)
         hasher.combine(level)
@@ -131,6 +135,86 @@ extension String {
     /// last `_` and the first occurrence of `unit` after it, parsed with `Int` (so an optional `+` or `-` sign is accepted), and any
     /// text after `unit` is ignored.
     fileprivate func splitVariableAndLevel(unit: StaticString) -> (name: Substring, level: Int)? {
+        let utf8 = self.utf8
+        var fastHit: (separatorOffset: Int, level: Int)?
+        let usedFast = utf8.withContiguousStorageIfAvailable { bytes -> Bool in
+            let count = bytes.count
+            var separatorOffset = -1
+            var i = count - 1
+            while i >= 0 {
+                if bytes[i] == UInt8(ascii: "_") {
+                    separatorOffset = i
+                    break
+                }
+                i -= 1
+            }
+            guard separatorOffset >= 0 else { return true }
+            let levelStart = separatorOffset + 1
+            let unitStart = unit.withUTF8Buffer { unitBytes -> Int in
+                let uCount = unitBytes.count
+                guard uCount > 0, count - levelStart >= uCount else { return -1 }
+                let firstByte = unitBytes[0]
+                let lastPossible = count - uCount
+                var pos = levelStart
+                while pos <= lastPossible {
+                    if bytes[pos] == firstByte {
+                        var matched = true
+                        var j = 1
+                        while j < uCount {
+                            if bytes[pos + j] != unitBytes[j] {
+                                matched = false
+                                break
+                            }
+                            j += 1
+                        }
+                        if matched {
+                            return pos
+                        }
+                    }
+                    pos += 1
+                }
+                return -1
+            }
+            guard unitStart > levelStart else { return true }
+            var idx = levelStart
+            var negative = false
+            let first = bytes[idx]
+            if first == UInt8(ascii: "-") {
+                negative = true
+                idx += 1
+            } else if first == UInt8(ascii: "+") {
+                idx += 1
+            }
+            guard idx < unitStart else { return true }
+            var value = 0
+            while idx < unitStart {
+                let d = bytes[idx] &- UInt8(ascii: "0")
+                if d > 9 { return true }
+                if negative {
+                    let (v1, o1) = value.multipliedReportingOverflow(by: 10)
+                    let (v2, o2) = v1.subtractingReportingOverflow(Int(d))
+                    if o1 || o2 { return true }
+                    value = v2
+                } else {
+                    let (v1, o1) = value.multipliedReportingOverflow(by: 10)
+                    let (v2, o2) = v1.addingReportingOverflow(Int(d))
+                    if o1 || o2 { return true }
+                    value = v2
+                }
+                idx += 1
+            }
+            fastHit = (separatorOffset, value)
+            return true
+        } ?? false
+        if usedFast {
+            guard let hit = fastHit else { return nil }
+            let separator = utf8.index(utf8.startIndex, offsetBy: hit.separatorOffset)
+            return (self[..<separator], hit.level)
+        }
+        return splitVariableAndLevelSlow(unit: unit)
+    }
+
+    private func splitVariableAndLevelSlow(unit: StaticString) -> (name: Substring, level: Int)? {
         let utf8 = self.utf8
         guard let separator = utf8.lastIndex(of: UInt8(ascii: "_")) else {
             return nil
@@ -198,7 +282,31 @@ where Primary: RawRepresentableString, Supplemental: RawRepresentableString {
 }
 
 extension VariableSchemaUnion: Hashable, Equatable
-where Primary: Hashable, Supplemental: Hashable {}
+where Primary: Hashable, Supplemental: Hashable {
+    @inlinable
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        switch (lhs, rhs) {
+        case (.primary(let l), .primary(let r)):
+            return l == r
+        case (.supplemental(let l), .supplemental(let r)):
+            return l == r
+        default:
+            return false
+        }
+    }
+
+    @inlinable
+    func hash(into hasher: inout Hasher) {
+        switch self {
+        case .primary(let variable):
+            hasher.combine(0 as UInt8)
+            hasher.combine(variable)
+        case .supplemental(let variable):
+            hasher.combine(1 as UInt8)
+            hasher.combine(variable)
+        }
+    }
+}
 
 extension VariableSchemaUnion: GenericVariable
 where Primary: GenericVariable, Supplemental: GenericVariable {
@@ -251,6 +359,29 @@ where Pressure: RawRepresentableString, Surface: RawRepresentableString {
 
 extension SurfaceAndPressureVariable: Hashable, Equatable
 where Pressure: Hashable, Surface: Hashable {
+    @inlinable
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        switch (lhs, rhs) {
+        case (.surface(let l), .surface(let r)):
+            return l == r
+        case (.pressure(let l), .pressure(let r)):
+            return l == r
+        default:
+            return false
+        }
+    }
+
+    @inlinable
+    func hash(into hasher: inout Hasher) {
+        switch self {
+        case .surface(let variable):
+            hasher.combine(0 as UInt8)
+            hasher.combine(variable)
+        case .pressure(let variable):
+            hasher.combine(1 as UInt8)
+            hasher.combine(variable)
+        }
+    }
 }
 
 extension SurfaceAndPressureVariable: GenericVariable
@@ -353,6 +484,34 @@ where
 
 extension SurfacePressureAndHeightVariable: Hashable, Equatable
 where Pressure: Hashable, Surface: Hashable, Height: Hashable {
+    @inlinable
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        switch (lhs, rhs) {
+        case (.surface(let l), .surface(let r)):
+            return l == r
+        case (.pressure(let l), .pressure(let r)):
+            return l == r
+        case (.height(let l), .height(let r)):
+            return l == r
+        default:
+            return false
+        }
+    }
+
+    @inlinable
+    func hash(into hasher: inout Hasher) {
+        switch self {
+        case .surface(let variable):
+            hasher.combine(0 as UInt8)
+            hasher.combine(variable)
+        case .pressure(let variable):
+            hasher.combine(1 as UInt8)
+            hasher.combine(variable)
+        case .height(let variable):
+            hasher.combine(2 as UInt8)
+            hasher.combine(variable)
+        }
+    }
 }
 
 extension SurfacePressureAndHeightVariable: GenericVariable
@@ -551,4 +710,14 @@ extension GenericVariable {
 }
 
 extension VariableOrSpread: Hashable, Equatable where Variable: Hashable {
+    @inlinable
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.isSpread == rhs.isSpread && lhs.variable == rhs.variable
+    }
+
+    @inlinable
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(variable)
+        hasher.combine(isSpread)
+    }
 }
