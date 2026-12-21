@@ -1208,4 +1208,20 @@ struct DummyDataProvider: ModelFlatbufferSerialisable {
             }
         }
     }
+
+    @Test func timestampFormatting() {
+        let times = [Timestamp(-1801), .noData, Timestamp(-1800), Timestamp(0), Timestamp(-1801)]
+        let json = times.iterate(format: .iso8601, utc_offset_seconds: 1800, quotedString: true, onlyDate: false)
+        let expected = ["\"1969-12-31T23:59\"", "null", "\"1970-01-01T00:00\"", "\"1970-01-01T00:30\"", "\"1969-12-31T23:59\""]
+        #expect(Array(json) == expected)
+        #expect(Array(json) == expected)
+        let unix = times.iterate(format: .unixtime, utc_offset_seconds: 1800, quotedString: true, onlyDate: true)
+        #expect(Array(unix) == ["-1801", "null", "-1800", "0", "-1801"])
+
+        let range = TimerangeDt(start: Timestamp(2024, 3, 1), nTime: 3, dtSeconds: 900)
+        let csv = range.iterate(format: .iso8601, utc_offset_seconds: -900, quotedString: false, onlyDate: false)
+        #expect(Array(csv) == ["2024-02-29T23:45", "2024-03-01T00:00", "2024-03-01T00:15"])
+        let dates = range.iterate(format: .iso8601, utc_offset_seconds: -900, quotedString: true, onlyDate: true)
+        #expect(Array(dates) == ["\"2024-02-29\"", "\"2024-03-01\"", "\"2024-03-01\""])
+    }
 }
