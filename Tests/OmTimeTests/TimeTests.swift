@@ -33,6 +33,7 @@ import Testing
     }
 
     @Test func timeFormats() throws {
+        #expect(Timestamp(0).lastModifiedHttpDateFormat == "Thu, 01 Jan 1970 00:00:00 GMT")
         #expect(try Timestamp.from(yyyymmdd: "20211123").format_YYYYMMddHH == "2021112300")
         #expect(try Timestamp.from(yyyymmdd: "2021112323").format_YYYYMMddHH == "2021112323")
         #expect(try Timestamp.from(yyyymmdd: "20211123235958").iso8601_YYYY_MM_dd_HH_mm == "2021-11-23T23:59")
@@ -184,6 +185,7 @@ import Testing
             #expect(Array(time) == expected)
             #expect(time.map { $0 } == expected)
             #expect(time.underestimatedCount <= expected.count)
+            #expect(time.underestimatedCount == (time.dtSeconds == .dtSecondsMonthly ? 0 : time.count))
             var iterator = time.makeIterator()
             for timestamp in expected {
                 #expect(iterator.next() == timestamp)
@@ -196,5 +198,10 @@ import Testing
         #expect(Array(TimerangeDt(start: start, nTime: 3, dtSeconds: 3600)) == [start, start.add(3600), start.add(7200)])
         #expect(Array(TimerangeDt(start: start, to: start.add(7201), dtSeconds: 3600)) == [start, start.add(3600), start.add(7200)])
         #expect(Array(TimerangeDt(range: Timestamp(2021, 11, 15)..<Timestamp(2022, 2, 2), dtSeconds: .dtSecondsMonthly)) == [Timestamp(2021, 11, 1), Timestamp(2021, 12, 1), Timestamp(2022, 1, 1)])
+    }
+    @Test func timerangeDurationOverflow() {
+        let time = TimerangeDt(start: Timestamp(Int.min), to: Timestamp(0), dtSeconds: Int.max)
+        #expect(time.underestimatedCount == 0)
+        #expect(Array(time) == [Timestamp(Int.min), Timestamp(-1)])
     }
 }

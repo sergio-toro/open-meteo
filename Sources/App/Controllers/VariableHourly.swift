@@ -1,7 +1,7 @@
 import Foundation
 
 /// Define all available surface weather variables
-enum ForecastSurfaceVariable: String, GenericVariableMixable, CaseIterable {
+enum ForecastSurfaceVariable: String, StringEnumHashable, GenericVariableMixable, CaseIterable {
     /// Maps to `temperature_2m`. Used for compatibility with `current_weather` block
     case temperature
     /// Maps to `windspeed_10m`. Used for compatibility with `current_weather` block
@@ -550,7 +550,7 @@ enum ForecastSurfaceVariable: String, GenericVariableMixable, CaseIterable {
 }
 
 /// Available pressure level variables
-enum ForecastPressureVariableType: String, GenericVariableMixable, CaseIterable {
+enum ForecastPressureVariableType: String, StringEnumHashable, GenericVariableMixable, CaseIterable {
     case temperature
     case geopotential_height
     case relativehumidity
@@ -595,7 +595,7 @@ struct ForecastPressureVariable: PressureVariableRespresentable, GenericVariable
 }
 
 /// Available pressure level variables
-enum ForecastHeightVariableType: String, GenericVariableMixable, CaseIterable {
+enum ForecastHeightVariableType: String, StringEnumHashable, GenericVariableMixable, CaseIterable {
     case temperature
     case relativehumidity
     case relative_humidity
@@ -1121,7 +1121,7 @@ struct VariableHourlyMappings<Reader: GenericReaderProtocol> {
                 let out = [Float](unsafeUninitializedCapacity: n) { buf, initializedCount in
                     shortwave.data.withUnsafeBufferPointer { src in
                         for i in 0..<n {
-                            buf[i] = src[i] * scale
+                            buf[i] = max(src[i] * scale, 0)
                         }
                     }
                     initializedCount = n
@@ -1378,7 +1378,7 @@ struct VariableHourlyMappings<Reader: GenericReaderProtocol> {
                 return .two(.raw(shortwave), .raw(legacyShortwave)) { shortwave, legacyShortwave, _ in
                     var data = shortwave.data
                     data.integrateIfNaN(legacyShortwave.data)
-                    return DataAndUnit(data, shortwave.unit)
+                    return DataAndUnit(data.map { max($0, 0) }, shortwave.unit)
                 }
             case .diffuse_radiation:
                 guard
@@ -1388,7 +1388,7 @@ struct VariableHourlyMappings<Reader: GenericReaderProtocol> {
                     return nil
                 }
                 return .two(.mapped(shortwave), .mapped(direct)) { shortwave, direct, _ in
-                    return DataAndUnit(zip(shortwave.data, direct.data).map { max($0 - $1, 0) }, shortwave.unit)
+                    return DataAndUnit(zip(shortwave.data, direct.data).map(Zensun.radiationResidual), shortwave.unit)
                 }
             case .diffuse_radiation_spread:
                 // Cannot derive a difference spread without covariance or member-level data.
@@ -1471,11 +1471,11 @@ struct VariableHourlyMappings<Reader: GenericReaderProtocol> {
             // variable dependent corrections of raw data
             switch variable {
             case .shortwave_radiation:
-                guard let shortwave = shortwaveRadiationInput() else {
-                    return nil
+                if compatibility.shortwaveRadiationScale != nil, let shortwave = shortwaveRadiationInput() {
+                    return .from(input: shortwave)
                 }
-                return .from(input: shortwave)
-            case .direct_radiation, .diffuse_radiation:
+                fallthrough
+            case .shortwave_radiation_clear_sky, .direct_radiation, .diffuse_radiation:
                 return .one(.raw(rawVariable)) { radiation, _ in
                     let n = radiation.data.count
                     let out = [Float](unsafeUninitializedCapacity: n) { buf, initializedCount in
@@ -1923,7 +1923,7 @@ struct VariableHourlyMappings<Reader: GenericReaderProtocol> {
                         swrad.data.withUnsafeBufferPointer { sp in
                             direct.data.withUnsafeBufferPointer { dp in
                                 for i in 0..<n {
-                                    buf[i] = max(sp[i] - dp[i], 0)
+                                    buf[i] = Zensun.radiationResidual(shortwave: sp[i], component: dp[i])
                                 }
                             }
                         }
@@ -1949,7 +1949,7 @@ struct VariableHourlyMappings<Reader: GenericReaderProtocol> {
                         swrad.data.withUnsafeBufferPointer { sp in
                             diffuse.data.withUnsafeBufferPointer { dp in
                                 for i in 0..<n {
-                                    buf[i] = max(sp[i] - dp[i], 0)
+                                    buf[i] = Zensun.radiationResidual(shortwave: sp[i], component: dp[i])
                                 }
                             }
                         }
@@ -1966,7 +1966,7 @@ struct VariableHourlyMappings<Reader: GenericReaderProtocol> {
                         swrad.data.withUnsafeBufferPointer { sp in
                             diffuse.withUnsafeBufferPointer { dp in
                                 for i in 0..<n {
-                                    buf[i] = max(sp[i] - dp[i], 0)
+                                    buf[i] = Zensun.radiationResidual(shortwave: sp[i], component: dp[i])
                                 }
                             }
                         }
@@ -2051,12 +2051,15 @@ struct VariableHourlyMappings<Reader: GenericReaderProtocol> {
                 return DataAndUnit(snowfall, .centimetre)
             }
         case .direct_normal_irradiance, .direct_normal_irradiance_spread:
-            guard let directRadiation  = getDeriverMap(variable: variable == .direct_normal_irradiance ? .direct_radiation : .direct_radiation_spread) else {
+            let isSpread = variable == .direct_normal_irradiance_spread
+            guard let directRadiation = getDeriverMap(variable: isSpread ? .direct_radiation_spread : .direct_radiation) else {
                 return nil
             }
             return .located { reader in
-                .one(.mapped(directRadiation)) { dhi, time in
-                    let dni = Zensun.calculateBackwardsDNI(directRadiation: dhi.data, latitude: reader.modelLat, longitude: reader.modelLon, timerange: time.time)
+                .one(.mapped(directRadiation)) { directHorizontal, time in
+                    let dni = isSpread
+                        ? Zensun.calculateBackwardsDNISpread(directSpread: directHorizontal.data, latitude: reader.modelLat, longitude: reader.modelLon, timerange: time.time)
+                        : Zensun.calculateBackwardsDNI(directRadiation: directHorizontal.data, latitude: reader.modelLat, longitude: reader.modelLon, timerange: time.time)
                     return DataAndUnit(dni, .wattPerSquareMetre)
                 }
             }
@@ -2192,98 +2195,41 @@ struct VariableHourlyMappings<Reader: GenericReaderProtocol> {
                 visibilityMeters: Reader.variableFromString("visibility"),
                 categoricalFreezingRain: Reader.variableFromString("categorical_freezing_rain")
             )
-        case .shortwave_radiation_instant:
-            guard let radiation = getDeriverMap(variable: .shortwave_radiation) else {
+        case .shortwave_radiation_instant, .shortwave_radiation_clear_sky_instant:
+            let input: ForecastSurfaceVariable = variable == .shortwave_radiation_instant ? .shortwave_radiation : .shortwave_radiation_clear_sky
+            guard let radiation = getDeriverMap(variable: input) else {
                 return nil
             }
             return .located { reader in
-                .one(.mapped(radiation)) { sw, time in
-                    let factor = Zensun.backwardsAveragedToInstantFactor(time: time.time, latitude: reader.modelLat, longitude: reader.modelLon)
-                    let n = Swift.min(sw.data.count, factor.count)
-                    let out = [Float](unsafeUninitializedCapacity: n) { buf, initializedCount in
-                        sw.data.withUnsafeBufferPointer { sp in
-                            factor.withUnsafeBufferPointer { fp in
-                                for i in 0..<n {
-                                    buf[i] = sp[i] * fp[i]
-                                }
-                            }
-                        }
-                        initializedCount = n
-                    }
-                    return DataAndUnit(out, sw.unit)
+                .one(.mapped(radiation), padding: .nextStep) { sw, time in
+                    let instant = Zensun.calculateInstantRadiation(sw.data, latitude: reader.modelLat, longitude: reader.modelLon, timerange: time.time, output: .shortwave)
+                    return DataAndUnit(instant, sw.unit)
                 }
             }
-        case .shortwave_radiation_clear_sky_instant:
-            guard let radiation = getDeriverMap(variable: .shortwave_radiation_clear_sky) else {
+        case .direct_normal_irradiance_instant, .direct_radiation_instant, .diffuse_radiation_instant:
+            guard let direct = getDeriverMap(variable: .direct_radiation) else {
                 return nil
             }
-            return .located { reader in
-                .one(.mapped(radiation)) { sw, time in
-                    let factor = Zensun.backwardsAveragedToInstantFactor(time: time.time, latitude: reader.modelLat, longitude: reader.modelLon)
-                    let n = Swift.min(sw.data.count, factor.count)
-                    let out = [Float](unsafeUninitializedCapacity: n) { buf, initializedCount in
-                        sw.data.withUnsafeBufferPointer { sp in
-                            factor.withUnsafeBufferPointer { fp in
-                                for i in 0..<n {
-                                    buf[i] = sp[i] * fp[i]
-                                }
-                            }
-                        }
-                        initializedCount = n
+            let output: Zensun.InstantRadiationOutput
+            switch variable {
+            case .direct_normal_irradiance_instant: output = .dni
+            case .diffuse_radiation_instant: output = .diffuse
+            default: output = .direct
+            }
+            guard let shortwave = getDeriverMap(variable: .shortwave_radiation) else {
+                if case .diffuse = output { return nil }
+                return .located { reader in
+                    .one(.mapped(direct), padding: .nextStep) { direct, time in
+                        let data = Zensun.calculateInstantRadiation(direct.data, latitude: reader.modelLat, longitude: reader.modelLon, timerange: time.time, output: output)
+                        return DataAndUnit(data, direct.unit)
                     }
-                    return DataAndUnit(out, sw.unit)
                 }
             }
-        case .direct_normal_irradiance_instant:
-            guard let directRadiation  = getDeriverMap(variable: .direct_radiation) else {
-                return nil
-            }
             return .located { reader in
-                .one(.mapped(directRadiation)) { direct, time in
-                    let dni = Zensun.calculateBackwardsDNI(directRadiation: direct.data, latitude: reader.modelLat, longitude: reader.modelLon, timerange: time.time, convertToInstant: true)
-                    return DataAndUnit(dni, direct.unit)
-                }
-            }
-        case .direct_radiation_instant:
-            guard let directRadiation  = getDeriverMap(variable: .direct_radiation) else {
-                return nil
-            }
-            return .located { reader in
-                .one(.mapped(directRadiation)) { direct, time in
-                    let factor = Zensun.backwardsAveragedToInstantFactor(time: time.time, latitude: reader.modelLat, longitude: reader.modelLon)
-                    let n = Swift.min(direct.data.count, factor.count)
-                    let out = [Float](unsafeUninitializedCapacity: n) { buf, initializedCount in
-                        direct.data.withUnsafeBufferPointer { dp in
-                            factor.withUnsafeBufferPointer { fp in
-                                for i in 0..<n {
-                                    buf[i] = dp[i] * fp[i]
-                                }
-                            }
-                        }
-                        initializedCount = n
-                    }
-                    return DataAndUnit(out, direct.unit)
-                }
-            }
-        case .diffuse_radiation_instant:
-            guard let diffuseRadiation  = getDeriverMap(variable: .diffuse_radiation) else {
-                return nil
-            }
-            return .located { reader in
-                .one(.mapped(diffuseRadiation)) { diff, time in
-                    let factor = Zensun.backwardsAveragedToInstantFactor(time: time.time, latitude: reader.modelLat, longitude: reader.modelLon)
-                    let n = Swift.min(diff.data.count, factor.count)
-                    let out = [Float](unsafeUninitializedCapacity: n) { buf, initializedCount in
-                        diff.data.withUnsafeBufferPointer { dp in
-                            factor.withUnsafeBufferPointer { fp in
-                                for i in 0..<n {
-                                    buf[i] = dp[i] * fp[i]
-                                }
-                            }
-                        }
-                        initializedCount = n
-                    }
-                    return DataAndUnit(out, diff.unit)
+                .two(.mapped(shortwave), .mapped(direct), padding: .nextStep) { total, direct, time in
+                    let data = Zensun.calculateInstantRadiation(direct.data, component: .shortwave(total.data), latitude: reader.modelLat, longitude: reader.modelLon, timerange: time.time, output: output)
+                    if case .diffuse = output { return DataAndUnit(data, total.unit) }
+                    return DataAndUnit(data, direct.unit)
                 }
             }
         case .wet_bulb_temperature_2m:
@@ -2306,30 +2252,21 @@ struct VariableHourlyMappings<Reader: GenericReaderProtocol> {
         case .temperature_180m:
             return .direct(Reader.variableFromString("temperature_200m")) ??
                 .direct(Reader.variableFromString("temperature_150m"))
-        case .global_tilted_irradiance:
+        case .global_tilted_irradiance, .global_tilted_irradiance_instant:
+            let instant = variable == .global_tilted_irradiance_instant
+            // A horizontal panel receives the shortwave total even if a component is missing.
+            if settings.tilt == 0 {
+                return getDeriverMap(variable: instant ? .shortwave_radiation_instant : .shortwave_radiation)
+            }
             guard
-                let directRadiation = getDeriverMap(variable: .direct_radiation),
-                let diffuseRadiation = getDeriverMap(variable: .diffuse_radiation)
+                let direct = getDeriverMap(variable: .direct_radiation),
+                let shortwave = getDeriverMap(variable: .shortwave_radiation)
             else {
                 return nil
             }
             return .located { reader in
-                .two(.mapped(directRadiation), .mapped(diffuseRadiation)) { directRadiation, diffuseRadiation, time in
-                    let gti = Zensun.calculateTiltedIrradiance(directRadiation: directRadiation.data, diffuseRadiation: diffuseRadiation.data, tilt: settings.tilt, azimuth: settings.azimuth, latitude: reader.modelLat, longitude: reader.modelLon, timerange: time.time, convertBackwardsToInstant: false)
-                    return DataAndUnit(gti, .wattPerSquareMetre)
-                }
-            }
-
-        case .global_tilted_irradiance_instant:
-            guard
-                let directRadiation = getDeriverMap(variable: .direct_radiation),
-                let diffuseRadiation = getDeriverMap(variable: .diffuse_radiation)
-            else {
-                return nil
-            }
-            return .located { reader in
-                .two(.mapped(directRadiation), .mapped(diffuseRadiation)) { directRadiation, diffuseRadiation, time in
-                    let gti = Zensun.calculateTiltedIrradiance(directRadiation: directRadiation.data, diffuseRadiation: diffuseRadiation.data, tilt: settings.tilt, azimuth: settings.azimuth, latitude: reader.modelLat, longitude: reader.modelLon, timerange: time.time, convertBackwardsToInstant: true)
+                .two(.mapped(direct), .mapped(shortwave), padding: instant ? .nextStep : .none) { direct, shortwave, time in
+                    let gti = Zensun.calculateTiltedIrradiance(directRadiation: direct.data, shortwaveRadiation: shortwave.data, tilt: settings.tilt, azimuth: settings.azimuth, latitude: reader.modelLat, longitude: reader.modelLon, timerange: time.time, convertBackwardsToInstant: instant)
                     return DataAndUnit(gti, .wattPerSquareMetre)
                 }
             }

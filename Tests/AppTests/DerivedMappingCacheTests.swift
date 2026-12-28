@@ -63,7 +63,11 @@ import Testing
     /// Mappings shared between locations must give the same values as mappings built for each location.
     @Test(arguments: [DomainRegistry.ncep_gfs013, .ncep_hrrr_conus, .meteofrance_arome_france_hd, .kma_gdps])
     func sharedMappingsMatchPerLocationMappings(domain: DomainRegistry) async throws {
-        let options = try GenericReaderOptions()
+        // Non-zero tilt so global_tilted_irradiance exercises the location-dependent path
+        // instead of short-circuiting to horizontal shortwave_radiation.
+        var options = try GenericReaderOptions()
+        options.tilt = 30
+        options.azimuth = 0
         let cache = VariableHourlyMappingCache()
         var resultsByVariable = [String: [DataAndUnit?]]()
         for location in locations {

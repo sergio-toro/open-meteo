@@ -153,6 +153,18 @@ public struct Timestamp: Hashable, Sendable {
         return Weekday(rawValue: Int8((unixDay + 4).moduloPositive(7)))!
     }
 
+    package static let httpWeekdays = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+    package static let httpMonths = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+    /// HTTP `Last-Modified` value in GMT using English weekday and month abbreviations.
+    /// Format `EEE, dd MMM yyyy HH:mm:ss GMT`, for example `Thu, 01 Jan 1970 00:00:00 GMT`.
+    public var lastModifiedHttpDateFormat: String {
+        let (year, month, day) = utcDateComponents
+        let weekdayName = Self.httpWeekdays[Int(weekday.rawValue)]
+        let monthName = Self.httpMonths[Int(month) - 1]
+        return "\(weekdayName), \(Int(day).zeroPadded(len: 2)) \(monthName) \(year) \(hh):\(mm):\(second.zeroPadded(len: 2)) GMT"
+    }
+
     /// With format `yyyy-MM-dd'T'HH:mm'`
     public var iso8601_YYYY_MM_dd_HH_mm: String {
         let (year, month, day) = utcDateComponents
@@ -459,12 +471,13 @@ extension TimerangeDt: Sequence {
         return Iterator(range: range, dtSeconds: dtSeconds)
     }
 
-    /// Lets `map` and `Array(...)` reserve capacity. `count` rounds down for ranges that are not a multiple of `dtSeconds`, so it never overestimates.
+    /// Reserve capacity for whole steps only. A range can span more than Int.max seconds even with few steps.
     @inlinable public var underestimatedCount: Int {
         if dtSeconds == .dtSecondsMonthly || dtSeconds <= 0 {
             return 0
         }
-        return count
+        let (seconds, overflow) = range.upperBound.timeIntervalSince1970.subtractingReportingOverflow(range.lowerBound.timeIntervalSince1970)
+        return overflow ? 0 : seconds / dtSeconds
     }
 }
 

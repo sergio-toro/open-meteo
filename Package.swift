@@ -14,6 +14,13 @@ let mArch: [String] = []
 let swiftArchFlags: [String] = []
 #endif
 
+/// Release flags for the library targets `OmFileIO` and `OmTime`. Cross-module optimisation lets `App` inline and
+/// specialise their generic helpers (`asyncMap`, file system and time types) instead of calling unspecialised
+/// generic code. Overflow and precondition checks stay on (no `-Ounchecked`): these targets also hold file and S3 code.
+let cmoFlags: [PackageDescription.SwiftSetting] = [
+    .unsafeFlags(["-cross-module-optimization"], .when(configuration: .release))
+]
+
 let swiftFlags: [PackageDescription.SwiftSetting] = [
     .unsafeFlags(["-cross-module-optimization", "-Ounchecked"] + swiftArchFlags,
     .when(configuration: .release))

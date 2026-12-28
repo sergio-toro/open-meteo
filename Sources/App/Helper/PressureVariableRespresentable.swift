@@ -1,4 +1,5 @@
 import Foundation
+import OmFileIO
 
 /// Represent a variable combined with a pressure level and helps decoding it
 protocol PressureVariableRespresentable: RawRepresentable
@@ -134,7 +135,7 @@ extension String {
     /// Accepts the same names as the previous `lastIndex(of: "_")` and `range(of: unit)` parser: the level is the text between the
     /// last `_` and the first occurrence of `unit` after it, parsed with `Int` (so an optional `+` or `-` sign is accepted), and any
     /// text after `unit` is ignored.
-    fileprivate func splitVariableAndLevel(unit: StaticString) -> (name: Substring, level: Int)? {
+    func splitVariableAndLevel(unit: StaticString) -> (name: Substring, level: Int)? {
         let utf8 = self.utf8
         var fastHit: (separatorOffset: Int, level: Int)?
         let usedFast = utf8.withContiguousStorageIfAvailable { bytes -> Bool in
@@ -220,17 +221,9 @@ extension String {
             return nil
         }
         let levelStart = utf8.index(after: separator)
-        let unitStart = unit.withUTF8Buffer { unit -> String.Index? in
-            var position = levelStart
-            while position < utf8.endIndex {
-                if utf8[position...].starts(with: unit) {
-                    return position
-                }
-                position = utf8.index(after: position)
-            }
-            return nil
-        }
-        guard let unitStart, let level = Int(self[levelStart..<unitStart]) else {
+        guard let unitRange = utf8[levelStart...].rangeFast(of: unit),
+            let level = Int(self[levelStart..<unitRange.lowerBound])
+        else {
             return nil
         }
         return (self[..<separator], level)

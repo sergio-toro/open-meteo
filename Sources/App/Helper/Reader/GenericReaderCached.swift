@@ -112,7 +112,6 @@ final class GenericReaderCached<Domain: GenericDomain, Variable: GenericVariable
         }
         cache[key] = data
     }
-
     /// Capacity reserved on the first read
     static var initialCapacity: Int { 48 }
 
